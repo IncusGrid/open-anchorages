@@ -143,6 +143,18 @@ python3 -m open_anchorages.verify /path/to/global-anchorages-odbl.geojson \
   --land-shp /path/to/land_polygons.shp
 ```
 
+### 5. Publishing a Dataset Release
+
+Use `scripts/publish_release.sh` to validate all four global GeoJSON/Zstd datasets (JSON schema + zero-PII check), regenerate and verify `SHA256SUMS.txt`, and upload a tagged GitHub Release:
+
+```bash
+# Dry run first
+./scripts/publish_release.sh v1.0.0 /path/to/release_dir --dry-run
+
+# Create & publish GitHub Release (uses RELEASE_NOTES_<tag>.md if present, or auto-generates notes)
+./scripts/publish_release.sh v1.0.0 /path/to/release_dir
+```
+
 ## License & Attribution
 
 - **Code**: [MIT License](LICENSE)
