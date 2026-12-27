@@ -51,8 +51,9 @@ FACILITY_OSMIUM_FILTERS = [
     "nwr/craft=boatbuilder,shipwright,sailmaker,rigger,marine_mechanic",
     "nwr/shop=boat,marine,chandlery",
     "nwr/service:boat:repair",
+    "nwr/service:yacht:repair",
     "nwr/boat:repair",
-    "nwr/repair",
+    "nwr/repair=boat,yacht,ship,marine,hull",
     # Places & waterways for SpatialNamer and CoastProximity
     "nwr/place=town,village,hamlet,suburb,quarter,neighbourhood,locality,island,islet,city",
     "nwr/natural=bay,cove,cape,peninsula,strait",
@@ -76,8 +77,8 @@ def _classify_feature(tags, geom_type):
     is_poly = geom_type in ("Polygon", "MultiPolygon")
     hw = tags.get("highway")
 
-    # Skip roads/railways unless explicitly tagged as slipway
-    if hw and tags.get("leisure") != "slipway":
+    # Skip roads/railways unless explicitly tagged as slipway or pedestrian pier (many piers carry highway=footway)
+    if hw and tags.get("leisure") != "slipway" and tags.get("man_made") != "pier":
         return out
 
     # 1. Facility elements (marinas, harbours, breakwaters, piers, boatyards, cranes, exclusions)
@@ -97,8 +98,9 @@ def _classify_feature(tags, geom_type):
         or tags.get("craft") in ("boatbuilder", "shipwright", "sailmaker", "rigger", "marine_mechanic")
         or tags.get("shop") in ("boat", "marine", "chandlery")
         or "service:boat:repair" in tags
+        or "service:yacht:repair" in tags
         or "boat:repair" in tags
-        or "repair" in tags
+        or any(tok in str(tags.get("repair", "")).lower() for tok in ("boat", "yacht", "ship", "marine", "hull"))
     ):
         # Skip huge anonymous industrial polygons with no name/maritime tag to keep spool compact
         if tags.get("landuse") == "industrial" and not (
@@ -523,29 +525,50 @@ def slice_overture_jsonl_to_tiles(overture_jsonl, tiles, out_dir):
 
 
 def _coast_from_land_shp(land_shp, bbox, water_lines):
-    """Build exact `coast_doc` for a tile from OSM `land_polygons.shp` + sliced river/canal ways."""
+    """Build exact `coast_doc` for a tile from OSM `land_polygons.shp` + sliced river/canal ways.
+
+    Dissolves `land-polygons-split-4326` polygons via `shapely.unary_union` before extracting
+    coastline rings so internal 1-deg tile-split cut seams across inland continents are NEVER
+    mistaken for real coastline. Fails loudly if the shapefile cannot be read.
+    """
     w, s, e, n = bbox
     pad = 0.08
     lines = list(water_lines)
-    try:
-        _, _, geoms_wkb, _ = pyogrio.raw.read(
-            land_shp,
-            bbox=(max(-180.0, w - pad), max(-85.0, s - pad), min(180.0, e + pad), min(85.0, n + pad)),
-            columns=[],
-        )
-        for g in shapely.from_wkb(geoms_wkb):
-            if g is None or g.is_empty:
-                continue
-            polys = list(g.geoms) if g.geom_type == "MultiPolygon" else ([g] if g.geom_type == "Polygon" else [])
-            for p in polys:
-                for ring in [p.exterior, *list(p.interiors)]:
-                    coords = list(ring.coords)
-                    if len(coords) < 2:
-                        continue
-                    pts = [[round(float(y), 5), round(float(x), 5)] for x, y in coords]
-                    lines.append({"tier": "sea", "kind": "coastline", "pts": pts})
-    except Exception:
-        pass
+    _, _, geoms_wkb, _ = pyogrio.raw.read(
+        land_shp,
+        bbox=(max(-180.0, w - pad), max(-85.0, s - pad), min(180.0, e + pad), min(85.0, n + pad)),
+        columns=[],
+    )
+    raw_polys = []
+    for g in shapely.from_wkb(geoms_wkb):
+        if g is None or g.is_empty:
+            continue
+        if g.geom_type == "MultiPolygon":
+            raw_polys.extend(g.geoms)
+        elif g.geom_type == "Polygon":
+            raw_polys.append(g)
+
+    if raw_polys:
+        merged = shapely.unary_union(raw_polys)
+        polys = list(merged.geoms) if merged.geom_type == "MultiPolygon" else ([merged] if merged.geom_type == "Polygon" else [])
+        # Keep only segments near the tile (+0.05 deg halo); outer perimeter of the dissolved
+        # split-tile union lies >= 0.08 deg outside the tile core and is excluded cleanly.
+        keep_w, keep_s, keep_e, keep_n = w - 0.05, s - 0.05, e + 0.05, n + 0.05
+        for p in polys:
+            for ring in [p.exterior, *list(p.interiors)]:
+                coords = list(ring.coords)
+                if len(coords) < 2:
+                    continue
+                seg = []
+                for x, y in coords:
+                    if keep_w <= x <= keep_e and keep_s <= y <= keep_n:
+                        seg.append([round(float(y), 5), round(float(x), 5)])
+                    else:
+                        if len(seg) >= 2:
+                            lines.append({"tier": "sea", "kind": "coastline", "pts": seg})
+                        seg = []
+                if len(seg) >= 2:
+                    lines.append({"tier": "sea", "kind": "coastline", "pts": seg})
     return {"bbox": bbox, "lines": lines}
 
 
@@ -731,26 +754,30 @@ def main():
             print(f"Extracting US NOAA S-57 ENC facility layers from {args.noaa_encs_zip} ...", flush=True)
             n_enc = extract_noaa_encs_to_tiles(args.noaa_encs_zip, tiles, args.tiles_dir)
             print(f"Extracted {n_enc:,} NOAA ENC facility features", flush=True)
-        done_marker.touch()
+        if not args.tile_ids:
+            done_marker.touch()
 
     # Optional incremental layers (can run even with --skip-slice on existing tiles_fac!)
-    if args.mooring_pbf and args.mooring_pbf.exists() and not (args.tiles_dir / ".moor_done").exists():
+    if args.mooring_pbf and args.mooring_pbf.exists() and (args.tile_ids or not (args.tiles_dir / ".moor_done").exists()):
         print(f"Slicing extra mooring areas from {args.mooring_pbf} ...", flush=True)
         n_m = slice_mooring_extras_from_pbf(args.mooring_pbf, tiles, args.tiles_dir)
         print(f"Sliced {n_m:,} extra mooring elements ({time.time()-t0:.1f}s)", flush=True)
-        (args.tiles_dir / ".moor_done").touch()
+        if not args.tile_ids:
+            (args.tiles_dir / ".moor_done").touch()
 
-    if args.noaa_encs_zip and args.noaa_encs_zip.exists() and not (args.tiles_dir / ".enc_moor_done").exists():
+    if args.noaa_encs_zip and args.noaa_encs_zip.exists() and (args.tile_ids or not (args.tiles_dir / ".enc_moor_done").exists()):
         print(f"Extracting US NOAA S-57 ENC mooring layers from {args.noaa_encs_zip} ...", flush=True)
         n_em = extract_noaa_enc_moorings_to_tiles(args.noaa_encs_zip, tiles, args.tiles_dir)
         print(f"Extracted {n_em:,} NOAA ENC mooring features ({time.time()-t0:.1f}s)", flush=True)
-        (args.tiles_dir / ".enc_moor_done").touch()
+        if not args.tile_ids:
+            (args.tiles_dir / ".enc_moor_done").touch()
 
-    if args.overture_jsonl and args.overture_jsonl.exists() and not (args.tiles_dir / ".overture_done").exists():
+    if args.overture_jsonl and args.overture_jsonl.exists() and (args.tile_ids or not (args.tiles_dir / ".overture_done").exists()):
         print(f"Slicing global Overture maritime places from {args.overture_jsonl} ...", flush=True)
         n_ov = slice_overture_jsonl_to_tiles(args.overture_jsonl, tiles, args.tiles_dir)
         print(f"Sliced {n_ov:,} Overture maritime places ({time.time()-t0:.1f}s)", flush=True)
-        (args.tiles_dir / ".overture_done").touch()
+        if not args.tile_ids:
+            (args.tiles_dir / ".overture_done").touch()
 
     # 2. Parallel discovery across all coastal tiles
     print(f"Running global Marinas/Harbours + Boatyards + Moorings discovery across {len(tiles)} tiles (workers={args.workers}) ...", flush=True)

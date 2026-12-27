@@ -552,5 +552,60 @@ class DiscoverMooringsTests(unittest.TestCase):
         self.assertGreaterEqual(len(res), 2)
 
 
+class GlobalFacilityRegressionTests(unittest.TestCase):
+    def test_split_land_polygons_internal_seam_is_dissolved_by_unary_union(self):
+        import tempfile
+        import numpy as np
+        import pyogrio
+        import shapely
+        from open_anchorages import global_facilities as gf
+
+        # Mimic OSM land-polygons-split-4326: two adjacent 1°x1° land tiles meeting at lon=10.0.
+        # An inland point at (40.5, 10.0) sits right on the split seam and must NOT get coast_dist=0!
+        with tempfile.TemporaryDirectory() as td:
+            shp_path = Path(td) / "land_polygons.shp"
+            p1 = shapely.Polygon([(9.0, 40.0), (10.0, 40.0), (10.0, 41.0), (9.0, 41.0), (9.0, 40.0)])
+            p2 = shapely.Polygon([(10.0, 40.0), (11.0, 40.0), (11.0, 41.0), (10.0, 41.0), (10.0, 40.0)])
+            geoms = shapely.to_wkb(np.array([p1, p2], dtype=object))
+            pyogrio.raw.write(
+                shp_path,
+                geoms,
+                field_data=[np.array([1, 2], dtype=np.int32)],
+                fields=["FID"],
+                geometry_type="Polygon",
+                crs="EPSG:4326",
+            )
+
+            coast = gf._coast_from_land_shp(shp_path, [9.2, 40.2, 10.8, 40.8], [])
+            # All outer polygon edges are outside [9.2..10.8, 40.2..40.8] +/- 0.05;
+            # the internal seam at lon=10.0 must be dissolved away completely.
+            self.assertEqual(coast["lines"], [])
+
+    def test_generic_repair_yes_non_maritime_shop_rejected_while_boat_repair_accepted(self):
+        coast = _coast_line(37.9600, 23.4800)
+        fac = {
+            "elements": [
+                {"type": "node", "id": 1, "lat": 37.9590, "lon": 23.4790,
+                 "tags": {"shop": "bicycle", "repair": "yes", "name": "City Bike Repair"}},
+                {"type": "node", "id": 2, "lat": 37.9600, "lon": 23.4800,
+                 "tags": {"shop": "tyres", "repair": "yes", "name": "Gomería Don Pillo"}},
+                {"type": "node", "id": 3, "lat": 37.9615, "lon": 23.4815,
+                 "tags": {"repair": "yes", "name": "Tech Repair"}},
+                {"type": "node", "id": 4, "lat": 37.9635, "lon": 23.4835,
+                 "tags": {"boat:repair": "yes", "name": "Aegean Hull Repair"}},
+            ]
+        }
+        res = by.discover_boatyards_region(fac, coast, region="gr")
+        self.assertEqual([r["name"] for r in res], ["Aegean Hull Repair"])
+
+    def test_pier_with_highway_footway_preserved_by_pbf_classifier(self):
+        from open_anchorages import global_facilities as gf
+
+        self.assertIn("fac", gf._classify_feature({"man_made": "pier", "highway": "footway"}, "LineString"))
+        self.assertEqual(gf._classify_feature({"highway": "footway", "name": "Coastal Path"}, "LineString"), [])
+        self.assertEqual(gf._classify_feature({"repair": "yes", "shop": "car_repair"}, "Point"), [])
+        self.assertIn("fac", gf._classify_feature({"repair": "boat"}, "Point"))
+
+
 if __name__ == "__main__":
     unittest.main()

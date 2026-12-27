@@ -72,29 +72,35 @@ def fetch_global_overture_jsonl(con, base_url, out_path, bbox=None):
     cur = con.execute(sql)
     out_path = pathlib.Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = out_path.with_suffix(out_path.suffix + ".tmp")
     n = 0
-    with out_path.open("w", encoding="utf-8") as fh:
-        while True:
-            batch = cur.fetchmany(10000)
-            if not batch:
-                break
-            for r in batch:
-                if r[6] is None or r[7] is None:
-                    continue
-                obj = {
-                    "id": r[0],
-                    "name": (r[1] or "").strip(),
-                    "name_en": (r[2] or "").strip(),
-                    "basic_category": r[3] or "",
-                    "category": r[4] or "",
-                    "confidence": round(float(r[5] or 0.0), 3),
-                    "lat": round(float(r[6]), 6),
-                    "lon": round(float(r[7]), 6),
-                    "source": r[8] or "",
-                    "website": r[9] or "",
-                }
-                fh.write(json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n")
-                n += 1
+    try:
+        with tmp_path.open("w", encoding="utf-8") as fh:
+            while True:
+                batch = cur.fetchmany(10000)
+                if not batch:
+                    break
+                for r in batch:
+                    if r[6] is None or r[7] is None:
+                        continue
+                    obj = {
+                        "id": r[0],
+                        "name": (r[1] or "").strip(),
+                        "name_en": (r[2] or "").strip(),
+                        "basic_category": r[3] or "",
+                        "category": r[4] or "",
+                        "confidence": round(float(r[5] or 0.0), 3),
+                        "lat": round(float(r[6]), 6),
+                        "lon": round(float(r[7]), 6),
+                        "source": r[8] or "",
+                        "website": r[9] or "",
+                    }
+                    fh.write(json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n")
+                    n += 1
+        tmp_path.replace(out_path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
     return n
 
 

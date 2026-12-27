@@ -365,9 +365,14 @@ def score_boatyard_element(el, coast_dist_m, nav_dist_m):
     amenity = tags.get("amenity", "")
     leisure = tags.get("leisure", "")
     website = (tags.get("website") or "").lower()
-    repair = " ".join(
-        str(tags.get(k, "")) for k in ("repair", "service:boat:repair", "boat:repair", "service:yacht:repair")
+    boat_repair = " ".join(
+        str(tags.get(k, "")) for k in ("service:boat:repair", "boat:repair", "service:yacht:repair")
     ).lower()
+    generic_repair = str(tags.get("repair", "")).lower()
+
+    # Reject non-maritime retail/repair shops (bicycle, car, tyres, mobile_phone, music, electronics, etc.)
+    if shop and shop not in ("boat", "marine", "chandlery", "hardware") and waterway != "boatyard" and industrial not in ("shipyard", "boatyard"):
+        return None
 
     # Cruising dry docks & haul-out boatyards MUST be reachable from navigable coastal/estuarine water!
     if coast_dist_m > 420.0:
@@ -453,7 +458,19 @@ def score_boatyard_element(el, coast_dist_m, nav_dist_m):
             if is_boat_crane:
                 is_explicit_yard = True
 
-    if any(tok in repair for tok in ("yes", "boat", "yacht", "ship", "marine", "hull")):
+    has_maritime_context = bool(
+        waterway == "boatyard"
+        or leisure == "marina"
+        or shop in ("boat", "marine")
+        or craft in ("boatbuilder", "shipwright", "marine_mechanic")
+        or seamark
+        or (name and YARD_NAME_RE.search(name))
+    )
+    if (
+        any(tok in boat_repair for tok in ("yes", "boat", "yacht", "ship", "marine", "hull"))
+        or any(tok in generic_repair for tok in ("boat", "yacht", "ship", "marine", "hull"))
+        or (generic_repair == "yes" and has_maritime_context)
+    ):
         score = max(score, 3.7)
         signals.append("boat_repair_tag")
         anchor_priority = max(anchor_priority, 3)
