@@ -67,3 +67,23 @@ Candidates require combined cross-family evidence `>= 3.55`. Dead-onshore ocean 
   - **OSM extraction**: `osmium tags-filter` + streaming GeoJSONSeq slicer uses `< 500 MB` RAM on the full ~89 GB OSM planet; the raw planet file is discarded immediately after extracting compact maritime tile layers.
   - **Sentinel-2 streaming**: Direct `/vsicurl/` windowed reads store **0 TB** of raw imagery on disk, persisting only `~2–4 GB` of compact detections and 2-bit `optland` GeoTIFFs across all `1,964` global tiles.
   - **End-to-end runtime**: ~12–20 hours on a single 16-core / 64 GB RAM machine with 350 GB NVMe storage (linearly shardable across multiple workers via `--shard i/N`).
+
+---
+
+## 9. V4 Anchorage Refinements & Local Compass Disambiguation
+
+- **Pan-European 115 m EMODnet Bathymetry (`fetch_emodnet_bathy_eu.py`)**: All 186 European coastal 4° × 4° EMODnet DTM quads are assembled into a zero-copy VRT (`emodnet_bathy_eu.vrt`), substantially increasing depth resolution along steep Mediterranean, Atlantic, and Nordic coastlines while retaining GEBCO 2024 globally.
+- **Local Compass Disambiguation (`tiler.disambiguate_local_names`)**: Whenever two or more reconciled anchorages within `8 km` share an identical normalized name (e.g., multiple sheltered coves around one island inheriting the island name), Pass 2 appends compact nautical compass suffixes `(N)`, `(NE)`, `(E)`, `(SE)`, `(S)`, `(SW)`, `(W)`, `(NW)` (refining to 16-wind sectors when needed) without modifying unrelated same-named places farther apart.
+
+## 10. Independent Harbours/Marinas, Dry Docks/Boatyards & Mooring Buoy Field Pipelines
+
+In addition to coastal anchorages, `open_anchorages.global_facilities` executes three mutually independent discovery methodologies across the same 1,964 coastal tiles from a single streaming OSM PBF pass (`osmium tags-filter` + `osmium export`), NOAA S-57 ENCs, and Overture Maps Places (`CDLA-Permissive-2.0`), followed by 3D ECEF cross-tile deduplication and strict naming/duplicate Quality Gates:
+
+1. **Harbours & Marinas (`discover_marinas.py`)**:
+   - Combines explicit OSM marinas/harbours, pontoon basins, harbourmasters, yacht clubs, and NOAA S-57 ENCs (`HRBFAC`, `SMCFAC`, `PONTON`) with a physical **Breakwater + Entrance-Light Town-Harbour detector** (paired breakwater/concrete mole + piers or red/green harbour entrance lights) to recover unmapped town quays and fishing harbours while rejecting beach groynes, rock riprap breakwaters, cargo/ferry terminals, and naval bases.
+2. **Dry Docks & Boatyards (`discover_boatyards.py`)**:
+   - Targets recreational and commercial yacht haul-out facilities (`waterway=boatyard`, `dock=drydock|floating|graving`, `industrial=shipyard|boatyard`, `crane:type=travel_lift|boat_hoist`, waterfront `boat_storage` hardstands, waterfront industrial boat workshops, NOAA `DRYDOC`/`GRIDRN`/`CRANES`), fused with strictly waterfront-corroborated **Overture Maps Places** (`CDLA-Permissive-2.0`).
+   - Measures waterfront proximity across polygon edges and coastal dredged harbour basins (`CoastProximity.bbox_dist_m` + `_extract_harbour_basin_lines`) so large 500–750 m hardstands and canal-basin shipyards measure true water-edge distance while inland workshops, offices, clubs, and military dockyards are rejected.
+3. **Mooring Buoy Fields (`discover_moorings.py`)**:
+   - Strictly separates recreational mooring buoy fields from free anchorages by fusing explicit OpenSeaMap/OSM mooring buoys (`seamark:type=mooring` with `category=buoy`, `mooring=buoy|visitor`), designated `small_craft_mooring` areas, official NOAA S-57 ENCs (`MORFAC` `CATMOR=7` excluding `STATUS=8` private buoys; `ACHARE` `CATACH=8`), and explicitly named Overture mooring fields.
+   - Clusters individual buoys using diameter-bounded anti-chaining clustering (`merge_m=220 m`, max cluster span `520 m`) centered on the buoy medoid, while excluding inland canal bollards/posts/dolphins, industrial ports, pier-equipped marina interiors, private/research/lighted buoys, and military moorings.

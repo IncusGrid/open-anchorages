@@ -13,7 +13,9 @@ import heapq
 import hmac
 import json
 import math
+import re
 import sys
+import unicodedata
 import zipfile
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -29,6 +31,15 @@ from scipy.spatial import cKDTree
 from open_anchorages.coast import STEP
 
 R_EARTH = 6371008.8
+_COMPASS_8 = ("N", "NE", "E", "SE", "S", "SW", "W", "NW")
+_COMPASS_16 = (
+    "N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE",
+    "S", "SSW", "SW", "WSW", "W", "WNW", "NW", "NNW",
+)
+_ALREADY_COMPASS_RE = re.compile(
+    r"(\s*\((N|NE|E|SE|S|SW|W|NW|NNE|ENE|ESE|SSE|SSW|WSW|WNW|NNW|North|South|East|West)\)|\s+(North|South|East|West))$",
+    re.I,
+)
 _DLON_DIVISORS = (2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0, 9.0, 10.0, 12.0, 15.0)
 _DIAG = float(STEP * np.sqrt(2.0))
 _CARD = float(STEP)
@@ -240,6 +251,93 @@ def _water_geodesic_within(lon1, lat1, lon2, lat2, max_m, land_geoms, land_tree)
     return False
 
 
+def _norm_label_key(name):
+    if not name:
+        return ""
+    s = unicodedata.normalize("NFKD", str(name).strip())
+    s = "".join(ch for ch in s if not unicodedata.combining(ch)).lower()
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def disambiguate_local_names(features, max_pair_m=8000.0):
+    """Append compact nautical compass suffixes `(NW)`, `(SW)`, `(SE)`, etc. when two or more
+    anchorages within `max_pair_m` (default 8 km) share the exact same name, without touching
+    unrelated same-named places farther apart."""
+    by_key = {}
+    for idx, f in enumerate(features):
+        nm = (f.get("properties", {}).get("name") or "").strip()
+        if not nm or nm.lower().startswith("unnamed") or _ALREADY_COMPASS_RE.search(nm):
+            continue
+        k = _norm_label_key(nm)
+        if k:
+            by_key.setdefault(k, []).append(idx)
+
+    for idxs in by_key.values():
+        if len(idxs) < 2:
+            continue
+        visited = set()
+        for start in idxs:
+            if start in visited:
+                continue
+            comp = []
+            stack = [start]
+            visited.add(start)
+            while stack:
+                cur = stack.pop()
+                comp.append(cur)
+                lo1 = float(features[cur]["properties"]["lon"])
+                la1 = float(features[cur]["properties"]["lat"])
+                for other in idxs:
+                    if other in visited:
+                        continue
+                    lo2 = float(features[other]["properties"]["lon"])
+                    la2 = float(features[other]["properties"]["lat"])
+                    if haversine_m(lo1, la1, lo2, la2) <= max_pair_m:
+                        visited.add(other)
+                        stack.append(other)
+            if len(comp) < 2:
+                continue
+
+            clat = sum(float(features[i]["properties"]["lat"]) for i in comp) / len(comp)
+            clon = sum(float(features[i]["properties"]["lon"]) for i in comp) / len(comp)
+            cos_lat = max(0.1, math.cos(math.radians(clat)))
+
+            az_by_i = {}
+            sec8_groups = {}
+            for i in comp:
+                dlat = float(features[i]["properties"]["lat"]) - clat
+                dlon = (float(features[i]["properties"]["lon"]) - clon) * cos_lat
+                az = (math.degrees(math.atan2(dlon, dlat)) + 360.0) % 360.0
+                az_by_i[i] = az
+                s8 = _COMPASS_8[int((az + 22.5) // 45.0) % 8]
+                sec8_groups.setdefault(s8, []).append(i)
+
+            labels = {}
+            for s8, members in sec8_groups.items():
+                if len(members) == 1:
+                    labels[members[0]] = s8
+                    continue
+                sec16_groups = {}
+                for i in members:
+                    s16 = _COMPASS_16[int((az_by_i[i] + 11.25) // 22.5) % 16]
+                    sec16_groups.setdefault(s16, []).append(i)
+                for s16, m16 in sec16_groups.items():
+                    if len(m16) == 1:
+                        labels[m16[0]] = s16
+                    else:
+                        m16_sorted = sorted(
+                            m16,
+                            key=lambda j: (float(features[j]["properties"]["lon"]), float(features[j]["properties"]["lat"])),
+                        )
+                        for rank, j in enumerate(m16_sorted, 1):
+                            labels[j] = f"{s16} {rank}"
+
+            for i in comp:
+                base_nm = features[i]["properties"]["name"].strip()
+                features[i]["properties"]["name"] = f"{base_nm} ({labels[i]})"
+    return features
+
+
 def reconcile_tiled_features(tile_runs, land_geoms, seam_collar_m=2200.0):
     """Pass-2 deterministic cross-tile seam reconciliation.
 
@@ -326,6 +424,7 @@ def reconcile_tiled_features(tile_runs, land_geoms, seam_collar_m=2200.0):
 
     final_feats = [ordered[i][2] for i in kept_idx]
     final_feats.sort(key=lambda f: f["id"])
+    disambiguate_local_names(final_feats)
     return final_feats
 
 

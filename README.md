@@ -1,30 +1,44 @@
 # Open Anchorages
 
-**Global anchorage intelligence, open to everyone.**
+**Global anchorage, harbour, boatyard, and mooring intelligence — open to everyone.**
 
-Open Anchorages is a deterministic, globally uniform, reproducible open-data pipeline that discovers and names maritime anchorages worldwide (`-60°` to `+80°` latitude) exclusively from openly licensed hydrographic, earth-observation, vessel-density, and coastal-geometry datasets.
+Open Anchorages is a deterministic, globally uniform, reproducible open-data suite that discovers and names coastal anchorages, harbours/marinas, dry docks/boatyards, and mooring buoy fields worldwide (`-60°` to `+80°` latitude) exclusively from openly licensed hydrographic, earth-observation, vessel-density, place, and coastal-geometry datasets.
 
 > **Important Notice:** All outputs are informational and research datasets only. **DO NOT USE FOR NAVIGATION.** Always consult official up-to-date nautical charts, Notices to Mariners, and local piloting conditions.
 
-## Global Dataset Status
+## Release 1.0.0 Global Dataset Summary
 
-The global dataset (`global-anchorages-odbl.geojson`) covers all **1,964 canonical coastal tiles** worldwide (`-60°` to `+80°` latitude) with **181,504 reconciled coastal anchorages** (`100%` verified water positions, `85,583` resolved bathymetry depths in `1.5–30.0 m`, `70.0%` direct named features, `99.66%` Latin/romanized names).
+Built uniformly across all **1,964 canonical coastal tiles** worldwide (`-60°` to `+80°` latitude), Release `1.0.0` comprises **188,127** global coastal maritime places across four independent open-data pipelines:
+
+| Dataset | Release Asset | Count | Methodology & Sources | License |
+|---|---|---:|---|---|
+| **Coastal Anchorages** | `global-anchorages-v4-odbl.geojson.zst` | **164,480** | Multi-season Sentinel-2 L2A + World Bank/EMODnet AIS + EMODnet 115 m EU / GEBCO 2024 bathymetry + GLO-30 + OSM + NOAA/NGA/Kartverket + GeoNames; local compass disambiguation | ODbL 1.0 |
+| **Harbours & Marinas** | `global-marinas-odbl.geojson` | **16,596** | OSM marinas, harbours, breakwater + entrance-light town-harbour detector, piers, and NOAA S-57 ENCs (`HRBFAC`/`SMCFAC`/`PONTON`) | ODbL 1.0 |
+| **Dry Docks & Boatyards** | `global-boatyards-odbl.geojson` | **5,264** | OSM boatyards, dry docks, travel-lifts, haul-out cranes, NOAA ENCs (`DRYDOC`/`GRIDRN`/`CRANES`), and waterfront-corroborated Overture Maps Places | ODbL 1.0 + CDLA-Permissive-2.0 |
+| **Mooring Buoy Fields** | `global-moorings-odbl.geojson` | **1,787** | OpenSeaMap/OSM recreational mooring buoys & small-craft mooring areas, NOAA ENCs (`MORFAC` `CATMOR=7`, `ACHARE` `CATACH=8`), and Overture mooring fields; diameter-bounded clustering | ODbL 1.0 + CDLA-Permissive-2.0 |
+
+All four datasets include verified `SHA256SUMS.txt` checksums and zero personal or vessel-identifying data (no MMSI, IMO, or callsigns).
 
 ## Overview
 
-The pipeline applies a single uniform, location-independent method to every coastline on Earth:
-
+### 1. Coastal Anchorages (`open_anchorages.global_runner`)
 1. **Physical Coastal Analysis**: Constructs a 75 m nearshore water lattice with 37.5 m exact ocean connectivity (carving sea-connected navigable estuaries/tidal rivers while eliminating disconnected inland lakes and preserving narrow fjord/harbor entrances), full 360° ray-cast fetch shelter (including mapped coral/rock reefs as wave barriers), and directional wave exposure from 30-year global surface wind climatology.
 2. **Dual Satellite Land, Intertidal & Commercial Port Guards**: Combines OSM coastline polygons with 10 m multi-temporal Copernicus Sentinel-2 permanent/intertidal optical land detection, 30 m Copernicus DEM GLO-30 elevation, commercial/tanker anchorage category filtering, and onshore ocean-surf / cliff drop-off rejection — ensuring zero points fall on unmapped skerries, piers, drying mudflats, or industrial shipping channels.
 3. **Orthogonal Evidence Fusion**: Max-pools signals within strictly separated evidence families (official charted anchorages, multi-resolution AIS vessel density, multi-season Sentinel-2 L2A boat groups and shifting-position recurrence, hydrographic/coastal infrastructure, and natural cove geomorphology) and sums across 450 m water-visible basins.
-4. **Water-Geodesic Deduplication & Global Seam Reconciliation**: Collapses duplicate detections along curving bays via 8-connected shortest-water-path Dijkstra on the non-inflated navigable water mask (never crossing land or merging opposite sides of a peninsula), both within each tile (Pass 1) and across tile seams including the `±180°` antimeridian (Pass 2).
-5. **Deterministic IDs, English/Latin Priority Naming & Full Provenance**: Emits deterministic WGS84 GeoJSON with coordinate-derived geohash IDs, priority-ordered internationally readable naming (official nautical sources → OpenStreetMap `name:en`/`int_name`/romanized → GeoNames/Wikidata → explicit cardinal geometric fallback), depth where resolved (`1.5–30.0 m`, preferring EMODnet 115 m DTM in Europe with GEBCO 2024 global fallback), and exact SHA-256 input provenance with zero personal or vessel-identifying data (no MMSI, IMO, or callsigns).
+4. **Water-Geodesic Deduplication, Global Seam Reconciliation & Local Compass Disambiguation**: Collapses duplicate detections along curving bays via 8-connected shortest-water-path Dijkstra on the non-inflated navigable water mask (never crossing land or merging opposite sides of a peninsula), both within each tile (Pass 1) and across tile seams including the `±180°` antimeridian (Pass 2), and appends compact compass suffixes (`(N)`, `(SW)`, `(E)`, …) when multiple anchorages within 8 km share the same name.
+5. **Deterministic IDs, English/Latin Priority Naming & Full Provenance**: Emits deterministic WGS84 GeoJSON with coordinate-derived geohash IDs, priority-ordered internationally readable naming (official nautical sources → OpenStreetMap `name:en`/`int_name`/romanized → GeoNames/Wikidata → explicit cardinal geometric fallback), depth where resolved (`1.5–30.0 m`, preferring pan-European 115 m EMODnet Bathymetry DTM with GEBCO 2024 global fallback), and exact SHA-256 input provenance.
+
+### 2. Harbours/Marinas, Boatyards & Mooring Buoy Fields (`open_anchorages.global_facilities`)
+Three dedicated, mutually independent open-data pipelines stream a single OSM PBF (`osmium tags-filter` + `osmium export`) alongside NOAA S-57 ENCs and Overture Maps Places (`CDLA-Permissive-2.0`) across all 1,964 coastal tiles with 3D ECEF cross-tile deduplication and strict naming/duplicate Quality Gates:
+- **Harbours & Marinas (`discover_marinas.py`)**: Fuses explicit marinas/harbours, pontoon basins, NOAA ENCs, and a breakwater + entrance-light town-harbour detector (recovering unmapped Mediterranean/coastal town quays while rejecting beach groynes, rock riprap, cargo terminals, and naval bases).
+- **Dry Docks & Boatyards (`discover_boatyards.py`)**: Targets haul-out yards, dry docks, travel-lifts, waterfront hardstands, NOAA `DRYDOC`/`GRIDRN`/`CRANES`, and waterfront-corroborated Overture Maps shipyards/boatyards with polygon-edge coastline & harbour-basin proximity (`CoastProximity.bbox_dist_m`).
+- **Mooring Buoy Fields (`discover_moorings.py`)**: Clusters recreational mooring buoys (`seamark:type=mooring` `category=buoy`, `MORFAC` `CATMOR=7`), `small_craft_mooring` areas (`ACHARE` `CATACH=8`), and explicit mooring fields with diameter-bounded anti-chaining clustering while excluding inland canal bollards/posts/dolphins, industrial ports, marina interiors, private/research/lighted buoys, and military moorings.
 
 See [METHODOLOGY.md](METHODOLOGY.md) for the complete algorithmic specification.
 
 ## Open Data Sources
 
-Every anchorage is derived strictly from openly licensed public datasets (full license details and attributions in [DATA_LICENSE.md](DATA_LICENSE.md)):
+Every place is derived strictly from openly licensed public datasets (full license details and attributions in [DATA_LICENSE.md](DATA_LICENSE.md)):
 
 | Category | Dataset | Coverage | License |
 |---|---|---|---|
@@ -34,6 +48,7 @@ Every anchorage is derived strictly from openly licensed public datasets (full l
 | **Elevation / Land Guard** | [Copernicus DEM GLO-30](https://dataspace.copernicus.eu/) (`30 m` surface elevation) | Global | Copernicus Open Data |
 | **Bathymetry** | [EMODnet Bathymetry DTM](https://emodnet.ec.europa.eu/en/bathymetry) (`~115 m` European seas) & [GEBCO 2024 Grid](https://www.gebco.net/data_and_products/gridded_bathymetry_data/) (`15"` global) | Europe / Global | CC BY 4.0 / Public Domain |
 | **Coastline & Maritime Map** | [OpenStreetMap](https://www.openstreetmap.org/) (`planet-latest.osm.pbf`, `land-polygons-split-4326`) | Global | ODbL 1.0 |
+| **Maritime Places** | [Overture Maps Foundation Places](https://overturemaps.org/) (`2026-12-16.0` GeoParquet) | Global | CDLA-Permissive-2.0 |
 | **Wind Climatology** | [NOAA PSL NCEP Reanalysis](https://psl.noaa.gov/data/gridded/data.ncep.reanalysis.derived.html) (`1991–2020` monthly 10 m wind) | Global | Public Domain |
 | **Official Hydrography & Names** | [NOAA S-57 ENCs & Coast Pilot](https://charts.noaa.gov/), [NGA World Port Index (Pub 150)](https://msi.nga.mil/), [Kartverket Ankerplasser](https://www.geonorge.no/), [GeoNames](https://www.geonames.org/) | Global / National | Public Domain / NLOD 2.0 / CC BY 4.0 |
 
@@ -101,7 +116,27 @@ python3 -m venv .venv
 .venv/bin/python -m unittest discover -s tests -p "test_*.py" -v
 ```
 
-### 3. Independent Output Verification
+### 3. Global Harbours, Boatyards & Mooring Buoy Fields
+
+```bash
+# Optional: fetch global maritime Overture Maps Places (CDLA-Permissive-2.0, requires duckdb)
+python3 -m open_anchorages.fetch_overture_places \
+  --out /path/to/work/raw/overture-maritime.jsonl
+
+# Build global-marinas-odbl.geojson, global-boatyards-odbl.geojson, and global-moorings-odbl.geojson
+python3 -m open_anchorages.global_facilities \
+  --pbf /path/to/work/raw/planet-latest.osm.pbf \
+  --mooring-pbf /path/to/work/raw/maritime-planet.osm.pbf \
+  --noaa-encs-zip /path/to/work/raw/All_ENCs.zip \
+  --overture-jsonl /path/to/work/raw/overture-maritime.jsonl \
+  --tiles /path/to/work/global_tiles.json \
+  --land-shp /path/to/work/land_polygons/land_polygons.shp \
+  --tiles-dir /path/to/work/tiles_fac \
+  --out /path/to/work/output \
+  --workers 16
+```
+
+### 4. Independent Output Verification
 
 ```bash
 python3 -m open_anchorages.verify /path/to/global-anchorages-odbl.geojson \
@@ -111,4 +146,4 @@ python3 -m open_anchorages.verify /path/to/global-anchorages-odbl.geojson \
 ## License & Attribution
 
 - **Code**: [MIT License](LICENSE)
-- **Generated Dataset**: **ODbL 1.0** — see [DATA_LICENSE.md](DATA_LICENSE.md) for full attribution of every open dataset used.
+- **Generated Datasets**: **ODbL 1.0** (with Overture Maps Foundation Places under **CDLA-Permissive-2.0** for boatyards and mooring fields) — see [DATA_LICENSE.md](DATA_LICENSE.md) for full attribution of every open dataset used.

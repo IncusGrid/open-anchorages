@@ -252,6 +252,22 @@ class GlobalTilingAndVerifierTests(unittest.TestCase):
     def test_pilots_handles_empty(self):
         self.assertEqual(pilots.load_for_tiles({}, [{"id": "t1", "padded": [0, 0, 1, 1]}]), {"t1": []})
 
+    def test_disambiguate_local_names_adds_compass_suffixes_locally_only(self):
+        feats = [
+            _make_feat("anc-1", 23.068, 39.164),
+            _make_feat("anc-2", 23.064, 39.152),
+            _make_feat("anc-3", 23.081, 39.153),
+            _make_feat("anc-far", 15.000, 44.000),
+        ]
+        for f in feats:
+            f["properties"]["name"] = "Palaió Tríkeri"
+        tiler.disambiguate_local_names(feats)
+        local_names = [f["properties"]["name"] for f in feats[:3]]
+        self.assertEqual(len(set(local_names)), 3)
+        for nm in local_names:
+            self.assertRegex(nm, r"^Palaió Tríkeri \([NESW]{1,3}\)$")
+        self.assertEqual(feats[3]["properties"]["name"], "Palaió Tríkeri")
+
 
 if __name__ == "__main__":
     unittest.main()

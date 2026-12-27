@@ -48,7 +48,7 @@ def _discover_global_common(cfg):
     gb = pick(cfg.get("global_bathy"), "gebco_2024_global.vrt", "gebco_2024_global.tif", "gebco.vrt")
     if gb is not None:
         _reg_file(common, "gebco_global.tif", gb, "GEBCO", gb.name)
-    eb = pick(cfg.get("emodnet_bathy"), "emodnet_bathy_global.tif", "emodnet_global.tif")
+    eb = pick(cfg.get("emodnet_bathy"), "emodnet_bathy_eu.vrt", "emodnet_bathy_global.tif", "emodnet_global.tif")
     if eb is not None:
         _reg_file(common, "emodnet_global.tif", eb, "EMODnet Bathymetry", eb.name)
     if "gebco_global.tif" not in common and "emodnet_global.tif" not in common:
@@ -327,7 +327,7 @@ def main():
                     failed += 1
                     print(f"[{done:4d}/{len(my_tiles)}] {tid}: FAILED ({err})", flush=True)
         if failed:
-            print(f"WARNING: {failed}/{len(my_tiles)} tiles failed", flush=True)
+            raise SystemExit(f"ERROR: {failed}/{len(my_tiles)} tiles failed in Pass 1; aborting Pass 2 reconciliation")
 
     if args.reconcile or args.reconcile_only:
         salt = os.environ.get(args.id_salt_env) if args.id_salt_env else None
