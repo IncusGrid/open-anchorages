@@ -31,7 +31,8 @@ from shapely.geometry import shape
 from open_anchorages import discover_boatyards as by
 from open_anchorages import discover_marinas as mar
 from open_anchorages import discover_moorings as dm
-from open_anchorages.facility_common import CoastProximity, hav_m, norm_tokens, quality_gates, to_feature_collection
+from open_anchorages.facility_common import hav_m, norm_tokens, to_feature_collection
+from open_anchorages.facility_common import quality_gates
 
 FACILITY_OSMIUM_FILTERS = [
     # Marinas, harbours, piers, breakwaters, seamarks, clubs
@@ -46,7 +47,7 @@ FACILITY_OSMIUM_FILTERS = [
     "nwr/building=boathouse",
     # Dry docks, boatyards, shipyards, cranes, boatbuilders, marine repair
     "nwr/industrial=shipyard,boatyard,ship_building,boat_building,marine",
-    "nwr/dock=drydock,floating,graving,tidal",
+    "nwr/dock=drydock,floating,graving,tidal,wet_dock",
     "nwr/man_made=crane",
     "nwr/craft=boatbuilder,shipwright,sailmaker,rigger,marine_mechanic",
     "nwr/shop=boat,marine,chandlery",
@@ -54,10 +55,11 @@ FACILITY_OSMIUM_FILTERS = [
     "nwr/service:yacht:repair",
     "nwr/boat:repair",
     "nwr/repair=boat,yacht,ship,marine,hull",
-    # Places & waterways for SpatialNamer and CoastProximity
+    # Places & waterways for SpatialNamer and CoastProximity (including wide river/estuary/lagoon banks)
     "nwr/place=town,village,hamlet,suburb,quarter,neighbourhood,locality,island,islet,city",
     "nwr/natural=bay,cove,cape,peninsula,strait",
     "w/waterway=river,canal,fairway",
+    "wr/water=river,tidal,estuary,lagoon,harbour,basin,dock",
 ]
 
 _PLACE_VALUES = frozenset({
@@ -93,7 +95,7 @@ def _classify_feature(tags, geom_type):
         or (is_way and tags.get("man_made") in ("pier", "breakwater"))
         or tags.get("building") == "boathouse"
         or tags.get("industrial") in ("shipyard", "boatyard", "ship_building", "boat_building", "marine")
-        or tags.get("dock") in ("drydock", "floating", "graving", "tidal")
+        or tags.get("dock") in ("drydock", "floating", "graving", "tidal", "wet_dock")
         or tags.get("man_made") == "crane"
         or tags.get("craft") in ("boatbuilder", "shipwright", "sailmaker", "rigger", "marine_mechanic")
         or tags.get("shop") in ("boat", "marine", "chandlery")
@@ -122,8 +124,10 @@ def _classify_feature(tags, geom_type):
     ):
         out.append("places")
 
-    # 3. Navigable waterways (river, canal, fairway, dock) for CoastProximity
+    # 3. Navigable waterways (river, canal, fairway, dock) + wide river/estuary/lagoon banks for CoastProximity
     if is_way and tags.get("waterway") in _WATERWAY_COAST_VALUES and not is_poly:
+        out.append("water")
+    elif is_poly and tags.get("natural") == "water" and tags.get("water") in ("river", "tidal", "estuary", "lagoon", "harbour", "basin", "dock"):
         out.append("water")
 
     return out
@@ -145,7 +149,7 @@ def _to_facility_element(fid, osm_type, tags, geom):
     t_out = tags
     if gtype in ("Polygon", "MultiPolygon") and tags.get("man_made") in ("pier", "breakwater") and "area" not in tags:
         t_out = dict(tags, area="yes")
-    return {
+    el = {
         "type": el_type if el_type in ("way", "relation") else "way",
         "id": fid,
         "bounds": {
@@ -156,21 +160,37 @@ def _to_facility_element(fid, osm_type, tags, geom):
         },
         "tags": t_out,
     }
+    # Preserve actual polygon perimeter for coastal harbour/marina water basins so L-shaped lagoons
+    # never turn their bounding box into fake coastline over land.
+    if gtype in ("Polygon", "MultiPolygon") and tags.get("natural") == "water" and (
+        tags.get("harbour") or tags.get("leisure") == "marina" or tags.get("water") in ("harbour", "basin", "dock", "lagoon")
+    ):
+        poly = geom if gtype == "Polygon" else max(geom.geoms, key=lambda g: g.area)
+        rc = list(poly.exterior.coords)
+        if len(rc) > 80:
+            step = max(1, len(rc) // 80)
+            rc = rc[::step] + ([rc[-1]] if rc[-1] != rc[::step][-1] else [])
+        el["pts"] = [[round(float(y), 5), round(float(x), 5)] for x, y in rc]
+    return el
 
 
 def _to_water_line(tags, geom):
-    ww = tags.get("waterway", "river")
-    tier = "sea" if ww in ("fairway", "dock") else "inland"
+    ww = tags.get("waterway") or tags.get("water") or "river"
+    tier = "sea" if ww in ("fairway", "dock", "tidal", "estuary", "harbour", "basin", "lagoon") else "inland"
     coords = []
     if geom.geom_type == "LineString":
         coords = list(geom.coords)
     elif geom.geom_type == "MultiLineString" and geom.geoms:
         coords = list(geom.geoms[0].coords)
+    elif geom.geom_type == "Polygon":
+        coords = list(geom.exterior.coords)
+    elif geom.geom_type == "MultiPolygon" and geom.geoms:
+        coords = list(max(geom.geoms, key=lambda g: g.area).exterior.coords)
     if len(coords) < 2:
         return None
     pts = [[round(float(y), 5), round(float(x), 5)] for x, y in coords]
-    if len(pts) > 40:
-        step = max(1, len(pts) // 40)
+    if len(pts) > 80:
+        step = max(1, len(pts) // 80)
         pts = pts[::step] + ([pts[-1]] if pts[-1] != pts[::step][-1] else [])
     return {"tier": tier, "kind": ww, "pts": pts}
 
@@ -597,15 +617,21 @@ def _extract_harbour_basin_lines(fac_doc, base_coast_doc, max_sea_dist_m=1500.0)
         if not is_basin:
             continue
         if base_coast is None:
+            from open_anchorages.facility_common import CoastProximity
             base_coast = CoastProximity(base_coast_doc)
         w, s, e, n = float(bb["minlon"]), float(bb["minlat"]), float(bb["maxlon"]), float(bb["maxlat"])
         if base_coast.bbox_dist_m((w, s, e, n)) > max_sea_dist_m:
             continue
-        out.append({
-            "tier": "sea",
-            "kind": "harbour_basin",
-            "pts": [[s, w], [s, e], [n, e], [n, w], [s, w]],
-        })
+        pts = el.get("pts")
+        if pts and len(pts) >= 3:
+            out.append({"tier": "sea", "kind": "harbour_basin", "pts": pts})
+        elif max(hav_m(s, w, s, e), hav_m(s, w, n, w)) <= 600.0:
+            # Fallback to bbox only for compact basins (< 600 m) lacking stored polygon coordinates
+            out.append({
+                "tier": "sea",
+                "kind": "harbour_basin",
+                "pts": [[s, w], [s, e], [n, e], [n, w], [s, w]],
+            })
     return out
 
 
@@ -632,10 +658,19 @@ def _process_tile_worker(args):
         overture_doc = json.loads(ov_p.read_bytes()) if ov_p.exists() else None
         coast_doc = _coast_from_land_shp(land_shp, [w, s, e, n], water_lines)
         basin_lines = _extract_harbour_basin_lines(fac_doc, coast_doc)
-        if basin_lines:
-            coast_doc = {"bbox": coast_doc["bbox"], "lines": coast_doc["lines"] + basin_lines}
+        # Official hydrographic ENC marina/pontoon features prove navigable waterfront on wide tidal
+        # rivers/estuaries (e.g. Hudson River, Wando River) where land_polygons lacks the river.
+        enc_water = []
+        if enc_doc:
+            for ef in enc_doc.get("features") or []:
+                elat, elon = float(ef["lat"]), float(ef["lon"])
+                enc_water.append({"tier": "sea", "kind": "enc_water", "pts": [[elat, elon], [elat + 1e-4, elon + 1e-4]]})
+        if basin_lines or enc_water:
+            coast_doc = {"bbox": coast_doc["bbox"], "lines": coast_doc["lines"] + basin_lines + enc_water}
 
-        marinas = mar.discover_marinas_region(fac_doc, coast_doc, region=tid, enc_doc=enc_doc, places_doc=places_doc)
+        marinas = mar.discover_marinas_region(
+            fac_doc, coast_doc, region=tid, enc_doc=enc_doc, places_doc=places_doc, overture_doc=overture_doc
+        )
         boatyards = by.discover_boatyards_region(
             fac_doc, coast_doc, region=tid, enc_doc=enc_doc, places_doc=places_doc, overture_doc=overture_doc
         )
@@ -649,11 +684,13 @@ def _process_tile_worker(args):
         ):
             for el in src_els:
                 tg = el.get("tags") or {}
+                nm = str(tg.get("name") or tg.get("name:en") or tg.get("name:fr") or "")
                 if (
                     tg.get("seamark:type") in ("mooring", "anchorage", "restricted_area")
                     or tg.get("mooring")
                     or tg.get("amenity") == "mooring"
                     or tg.get("leisure") == "mooring"
+                    or (tg.get("leisure") == "marina" and nm and dm.MOORING_FIELD_NAME_RE.search(nm))
                 ):
                     k = (el.get("type"), el.get("id"))
                     if k not in seen_m:

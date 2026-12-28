@@ -62,7 +62,24 @@ def enclosed(ranges):
     return (ranges <= 40).sum() >= 20 or walls.sum() >= 2
 
 
-def water_geodesic_suppress(coast, proposals, score):
+def bay_key(signal, row):
+    """Identity of the named bay behind named-place evidence; None for beaches, harbours and moorings.
+
+    The name comes first, so one bay known to several sources stays one bay.
+    """
+    ev = row[3]
+    if signal == "osm_named_bay":
+        if not ev.get("bay"):
+            return None
+    elif signal == "gn_bay_cove":
+        if ev.get("feature_code") in ("BCH", "BCHS"):
+            return None
+    elif signal != "wd_bay_cove":
+        return None
+    return (row[2] or "").strip().lower() or ev.get("id")
+
+
+def water_geodesic_suppress(coast, proposals, score, bays=None):
     """Greedy non-maximum suppression by shortest-water-path distance on non-inflated `nav_mask == 0`.
 
     Never crosses land or cuts diagonal land corners, so opposite sides of a peninsula
@@ -96,7 +113,18 @@ def water_geodesic_suppress(coast, proposals, score):
                 eu = float(np.hypot(r - r0, c - c0) * STEP)
                 vis_fn = getattr(coast, "visible_nav", getattr(coast, "visible", None))
                 is_vis = vis_fn(i, cand) if vis_fn is not None else False
-                if d <= 520.0 or is_vis or (d <= 650.0 and eu > 0.0 and d <= 1.25 * eu):
+                # A candidate sitting in a different named bay that also carries AIS (B) or
+                # chart (A) evidence keeps its own anchorage unless it is close: two named
+                # bays are two anchorages, while pure C+D / D+E surf-coast candidates stay merged.
+                limit = merge_m
+                if (
+                    bays is not None
+                    and bays[cand][0]
+                    and not (bays[cand][0] & bays[i][1])
+                    and ({"A", "B"} & set(proposals[cand][2].get("families", ())))
+                ):
+                    limit = max(520.0, 0.6 * merge_m)
+                if d <= limit and (d <= 520.0 or is_vis or (d <= 650.0 and eu > 0.0 and d <= 1.25 * eu)):
                     taken.add(cand)
             for dr, dc, step_m, is_diag in _NEIGHBORS_8:
                 nd = d + step_m
@@ -363,6 +391,7 @@ def discover_tile(ctx, tile_id, box, osm_land_shp, no_odbl=False):
 
     wb = ctx["grids"].get(tile_id, {}).get("leisure")
     wb_near_mask = np.zeros(len(coast.ll), dtype=bool)
+    wb_dist_m = np.full(len(coast.ll), np.inf)
     if wb is not None and wb.values.size:
         occ = wb.values > 0
         local = ndimage.convolve(occ.astype(int), np.ones((3, 3), int), mode="constant")
@@ -370,7 +399,8 @@ def discover_tile(ctx, tile_id, box, osm_land_shp, no_odbl=False):
         xs, ys = wb.position(rows, cols)
         if len(xs):
             wb_xy_all = np.array([coast.forward(lon, lat) for lon, lat in zip(xs, ys)]).reshape(-1, 2)
-            wb_near_mask = cKDTree(wb_xy_all).query(coast.xy_m)[0] <= 900.0
+            wb_dist_m = cKDTree(wb_xy_all).query(coast.xy_m)[0]
+            wb_near_mask = wb_dist_m <= 900.0
     else:
         local = np.zeros((0, 0), dtype=int)
         rows = cols = np.empty(0, dtype=int)
@@ -435,6 +465,9 @@ def discover_tile(ctx, tile_id, box, osm_land_shp, no_odbl=False):
         for p in parents:
             if p not in rec["parents"] and len(rec["parents"]) < 6:
                 rec["parents"].append(p)
+        key = bay_key(name, parents[0]) if parents else None
+        if key:
+            rec.setdefault("bays", set()).add(key)
 
     def snap(lon, lat, limit=600):
         return snap_smart(
@@ -673,6 +706,13 @@ def discover_tile(ctx, tile_id, box, osm_land_shp, no_odbl=False):
 
     # Basin-level cross-family water-visible pooling (450 m)
     pooled = {}
+    bays = {}
+    named_xy = [coast.forward(r[0], r[1]) for r in seeds if r[2] and r[2].strip()]
+    name_dist_m = (
+        cKDTree(np.array(named_xy).reshape(-1, 2)).query(coast.xy_m)[0]
+        if named_xy
+        else np.full(len(coast.ll), np.inf)
+    )
     if pool:
         p_keys = sorted(pool)
         p_tree = cKDTree(coast.xy_m[p_keys])
@@ -681,10 +721,12 @@ def discover_tile(ctx, tile_id, box, osm_land_shp, no_odbl=False):
             names = set(pool[i]["names"])
             mp = list(pool[i]["parents"])
             vobs = bool(pool[i]["vobs"])
+            nbrs = [i]
             for j_pos in p_tree.query_ball_point(coast.xy_m[i], 450):
                 j = p_keys[j_pos]
                 if j == i or not coast.visible(i, j):
                     continue
+                nbrs.append(j)
                 for fk, fv in pool[j]["fam"].items():
                     fams[fk] = max(fams.get(fk, 0.0), fv)
                 names |= pool[j]["names"]
@@ -693,6 +735,10 @@ def discover_tile(ctx, tile_id, box, osm_land_shp, no_odbl=False):
                     if p not in mp and len(mp) < 6:
                         mp.append(p)
             pooled[i] = (sum(fams.values()), len(fams), fams, names, mp, vobs)
+            bays[i] = (
+                pool[i].get("bays", set()),
+                set().union(*(pool[j].get("bays", set()) for j in nbrs)),
+            )
 
     props = {}
     for i, (ev_sum, n_fam, fams, names, mp, vobs) in pooled.items():
@@ -740,6 +786,10 @@ def discover_tile(ctx, tile_id, box, osm_land_shp, no_odbl=False):
             sheltered_c = sd_i <= 420.0 and score[i] >= 0.55 and wind[i] >= 0.50 and feats["max_arc_deg"][i] >= 190.0
             if not (strong_c and sheltered_c):
                 continue
+        # Points resting only on coast geometry and/or satellite detections are speculation
+        # where no leisure AIS exists within 8 km and no named place within 5 km.
+        if set(fams) <= {"C", "E"} and wb_dist_m[i] > 8000.0 and name_dist_m[i] > 5000.0:
+            continue
 
         if res_depth[i]:
             d_m = float(coast.depth[i])
@@ -788,5 +838,5 @@ def discover_tile(ctx, tile_id, box, osm_land_shp, no_odbl=False):
             {"merge_m": mm, "ev_score": round(ev_sum, 3), "families": sorted(fams), "signals": sorted(names)},
         )
 
-    picks = water_geodesic_suppress(coast, props, score)
+    picks = water_geodesic_suppress(coast, props, score, bays)
     return build_geojson(coast, seeds, picks, mode, res_depth, mask_ev, tile_id, extra_ev=list(em.evidence) + list(glo_ev))

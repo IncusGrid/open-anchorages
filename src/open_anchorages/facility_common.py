@@ -106,6 +106,7 @@ class CoastProximity:
         pts_nav = []
         self.lat0 = 0.0
         self.lon0 = 0.0
+        self.has_coast_doc = bool(coast_doc and "lines" in coast_doc)
         lines = coast_doc.get("lines", []) if coast_doc else []
         for ln in lines:
             kind = ln.get("kind", "water")
@@ -148,13 +149,13 @@ class CoastProximity:
 
     def dist_m(self, lat, lon):
         if self.tree is None:
-            return 0.0
+            return 1e9 if self.has_coast_doc else 0.0
         d, _ = self.tree.query(self.to_xy(lat, lon))
         return float(d)
 
     def nav_dist_m(self, lat, lon):
         if self.nav_tree is None:
-            return 0.0
+            return 1e9 if self.has_coast_doc else 0.0
         d, _ = self.nav_tree.query(self.to_xy(lat, lon))
         return float(d)
 
@@ -172,13 +173,13 @@ class CoastProximity:
         so large 500-750 m waterfront boatyards whose centroid sits >150 m back from the quay
         are measured at their actual waterfront edge."""
         if self.tree is None:
-            return 0.0
+            return 1e9 if self.has_coast_doc else 0.0
         dists, _ = self.tree.query(self._bbox_sample_xy(bounds))
         return float(np.min(dists))
 
     def bbox_nav_dist_m(self, bounds):
         if self.nav_tree is None:
-            return 0.0
+            return 1e9 if self.has_coast_doc else 0.0
         dists, _ = self.nav_tree.query(self._bbox_sample_xy(bounds))
         return float(np.min(dists))
 
@@ -493,13 +494,14 @@ def to_feature_collection(records, kind, notice="Open-data maritime facility dis
         lat = round(float(r["lat"]), 6)
         lon = round(float(r["lon"]), 6)
         uid = stable_id(kind[:3], lat, lon)
+        raw_nm = (r.get("name") or "").strip()
         props = {
             "id": uid,
             "kind": kind,
             "lat": lat,
             "lon": lon,
-            "name": r["name"] or f"Unnamed {kind.title()}",
-            "name_source": r.get("name_source", "direct"),
+            "name": raw_nm or f"Unnamed {kind.title()}",
+            "name_source": r.get("name_source", "direct") if raw_nm else "fallback",
             "score": round(float(r["score"]), 2),
             "signals": sorted(set(r["signals"])),
             "coast_dist_m": round(float(r.get("coast_dist_m", 0.0)), 1),
@@ -515,7 +517,6 @@ def to_feature_collection(records, kind, notice="Open-data maritime facility dis
             }
         )
     return {"type": "FeatureCollection", "features": feats, "notice": notice}
-
 
 def quality_gates(gen_feats, dup_m=120.0):
     """Compute deterministic hygiene Quality Gates across generated facility features."""

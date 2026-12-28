@@ -99,7 +99,12 @@ def tags(files, tile_id):
             pos["lon"],
             pos["lat"],
             preferred_osm_name(t),
-            dict(evidence, id=f"{el['type']}/{el['id']}"),
+            dict(
+                evidence,
+                id=f"{el['type']}/{el['id']}",
+                bay=t.get("natural") in ("bay", "cove")
+                or t.get("seamark:type") in ("anchorage", "anchor_berth"),
+            ),
         )
 
 

@@ -6,16 +6,16 @@ Open Anchorages is a deterministic, globally uniform, reproducible open-data sui
 
 > **Important Notice:** All outputs are informational and research datasets only. **DO NOT USE FOR NAVIGATION.** Always consult official up-to-date nautical charts, Notices to Mariners, and local piloting conditions.
 
-## Release 1.0.0 Global Dataset Summary
+## Release 1.1.0 Global Dataset Summary
 
-Built uniformly across all **1,964 canonical coastal tiles** worldwide (`-60°` to `+80°` latitude), Release `1.0.0` comprises **188,127** global coastal maritime places across four independent open-data pipelines:
+Built uniformly across all **1,964 canonical coastal tiles** worldwide (`-60°` to `+80°` latitude), Release `1.1.0` comprises **202,355** global coastal maritime places across four independent open-data pipelines:
 
 | Dataset | Release Asset | Count | Methodology & Sources | License |
 |---|---|---:|---|---|
-| **Coastal Anchorages** | `global-anchorages-v4-odbl.geojson.zst` | **164,480** | Multi-season Sentinel-2 L2A + World Bank/EMODnet AIS + EMODnet 115 m EU / GEBCO 2024 bathymetry + GLO-30 + OSM + NOAA/NGA/Kartverket + GeoNames; local compass disambiguation | ODbL 1.0 |
-| **Harbours & Marinas** | `global-marinas-odbl.geojson` | **16,596** | OSM marinas, harbours, breakwater + entrance-light town-harbour detector, piers, and NOAA S-57 ENCs (`HRBFAC`/`SMCFAC`/`PONTON`) | ODbL 1.0 |
-| **Dry Docks & Boatyards** | `global-boatyards-odbl.geojson` | **5,264** | OSM boatyards, dry docks, travel-lifts, haul-out cranes, NOAA ENCs (`DRYDOC`/`GRIDRN`/`CRANES`), and waterfront-corroborated Overture Maps Places | ODbL 1.0 + CDLA-Permissive-2.0 |
-| **Mooring Buoy Fields** | `global-moorings-odbl.geojson` | **1,787** | OpenSeaMap/OSM recreational mooring buoys & small-craft mooring areas, NOAA ENCs (`MORFAC` `CATMOR=7`, `ACHARE` `CATACH=8`), and Overture mooring fields; diameter-bounded clustering | ODbL 1.0 + CDLA-Permissive-2.0 |
+| **Coastal Anchorages** | `global-anchorages-v5-odbl.geojson.zst` | **174,873** | Multi-season Sentinel-2 L2A + World Bank/EMODnet AIS + EMODnet 115 m EU / GEBCO 2024 bathymetry + GLO-30 + fresh OSM planet (incl. estuaries/lagoons/reefs) + NOAA/NGA/Kartverket + GeoNames; remote C/E speculation filter & AIS/chart-backed separate named-bay preservation | ODbL 1.0 |
+| **Harbours & Marinas** | `global-marinas-odbl.geojson` | **19,958** | OSM marinas, harbours, breakwater + entrance-light town-harbour detector, piers, compact pier clusters, chained-basin splitting, Overture maritime places, and NOAA S-57 ENCs (`HRBFAC`/`SMCFAC`/`PONTON`) | ODbL 1.0 |
+| **Dry Docks & Boatyards** | `global-boatyards-odbl.geojson` | **5,728** | OSM boatyards, dry docks, travel-lifts, haul-out cranes, NOAA ENCs (`DRYDOC`/`GRIDRN`/`CRANES`), and waterfront-corroborated Overture Maps Places (with edge coast distance) | ODbL 1.0 + CDLA-Permissive-2.0 |
+| **Mooring Buoy Fields** | `global-moorings-odbl.geojson` | **1,796** | OpenSeaMap/OSM recreational mooring buoys & small-craft mooring areas, NOAA ENCs (`MORFAC` `CATMOR=7`, `ACHARE` `CATACH=8`), and Overture mooring fields; diameter-bounded clustering | ODbL 1.0 + CDLA-Permissive-2.0 |
 
 All four datasets include verified `SHA256SUMS.txt` checksums and zero personal or vessel-identifying data (no MMSI, IMO, or callsigns).
 

@@ -5,11 +5,10 @@ import sys
 import unittest
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from open_anchorages import discover_boatyards as by
 from open_anchorages import discover_marinas as mar
-from open_anchorages import discover_moorings as dm
 from open_anchorages import facility_common as fc
-from open_anchorages import global_facilities as gf
 
 
 def _coast_line(lat, lon):
@@ -117,7 +116,7 @@ class DiscoverMarinasTests(unittest.TestCase):
     def test_enc_smcfac_and_pontons_recover_unmapped_marina(self):
         enc = {
             "features": [
-                {"cell": "US5FL", "layer": "SMCFAC", "lat": 26.451, "lon": -82.031, "props": {"CATSCF": "['26']", "OBJNAM": "Sanibel Marina"}},
+                {"cell": "US5FL", "layer": "SMCFAC", "lat": 26.451, "lon": -82.031, "props": {"CATSCF": "['1']", "OBJNAM": "Sanibel Marina"}},
             ]
         }
         res = mar.discover_marinas_region({"elements": []}, _coast_line(26.451, -82.031), region="fl", enc_doc=enc)
@@ -337,6 +336,7 @@ class GlobalFacilitiesTests(unittest.TestCase):
 
     def test_pbf_facility_element_preserves_bounds_and_area_flag(self):
         import shapely
+        from open_anchorages import global_facilities as gf
         poly = shapely.box(23.085, 38.948, 23.086, 38.949)
         el = gf._to_facility_element(548331175, "way", {"man_made": "breakwater"}, poly)
         self.assertEqual(el["type"], "way")
@@ -346,6 +346,7 @@ class GlobalFacilitiesTests(unittest.TestCase):
         self.assertGreater(diag, 120.0)
 
     def test_global_cross_tile_deduplication(self):
+        from open_anchorages import global_facilities as gf
         recs = [
             {"lat": 38.9485, "lon": 23.0865, "name": "Skala Oreon", "name_source": "direct", "score": 4.4, "signals": ["a"]},
             {"lat": 38.9486, "lon": 23.0866, "name": "Orei Harbour", "name_source": "nearby_place", "score": 3.8, "signals": ["b"]},
@@ -457,6 +458,7 @@ class BoatyardOvertureFusionTests(unittest.TestCase):
         self.assertLess(res[0]["coast_dist_m"], 50.0)
 
     def test_harbour_basin_water_enables_dredged_basin_boatyard(self):
+        from open_anchorages import global_facilities as gf
         # Outer ocean coast 550 m away + dredged harbour basin right next to Sopromar travel-lift yard
         base_coast = {"bbox": [-8.70, 37.09, -8.65, 37.12], "lines": [{"kind": "coastline", "pts": [[37.101, -8.675], [37.101, -8.665]]}]}
         fac = {
@@ -492,6 +494,7 @@ class BoatyardOvertureFusionTests(unittest.TestCase):
 
 class DiscoverMooringsTests(unittest.TestCase):
     def test_clusters_buoys_and_rejects_private_commercial_naval_canal_and_marina(self):
+        from open_anchorages import discover_moorings as dm
 
         coast = _coast_line(43.6350, 15.6870)
         places = {
@@ -534,6 +537,7 @@ class DiscoverMooringsTests(unittest.TestCase):
         self.assertEqual(res[0]["buoy_count"], 3)
 
     def test_splits_over_chained_buoy_corridor_into_separate_fields(self):
+        from open_anchorages import discover_moorings as dm
         # 12 buoys spaced 100 m apart along a 1.1 km creek (must split, not chain into 1 giant pin!)
         coast = {"lines": [{"kind": "coastline", "pts": [[38.970, -76.505], [38.970, -76.475]]}]}
         moor_osm = {
@@ -605,6 +609,167 @@ class GlobalFacilityRegressionTests(unittest.TestCase):
         self.assertEqual(gf._classify_feature({"highway": "footway", "name": "Coastal Path"}, "LineString"), [])
         self.assertEqual(gf._classify_feature({"repair": "yes", "shop": "car_repair"}, "Point"), [])
         self.assertIn("fac", gf._classify_feature({"repair": "boat"}, "Point"))
+        self.assertIn("fac", gf._classify_feature({"dock": "wet_dock", "name": "Arbroath Marina"}, "Polygon"))
+        self.assertIn("water", gf._classify_feature({"natural": "water", "water": "river"}, "Polygon"))
+
+    def test_uk_island_ferry_coastguard_wet_dock_and_overture_marinas_recovered(self):
+        # 1. Coastguard + island ferry + breakwater + 2 floating pontoons (Ballycastle / Rathlin pattern)
+        coast = _coast_line(55.2065, -6.2392)
+        fac = {
+            "elements": [
+                {"type": "way", "id": 1, "bounds": {"minlat": 55.2060, "minlon": -6.2400, "maxlat": 55.2070, "maxlon": -6.2388},
+                 "tags": {"man_made": "breakwater"}},
+                {"type": "way", "id": 2, "bounds": {"minlat": 55.2063, "minlon": -6.2395, "maxlat": 55.2066, "maxlon": -6.2391},
+                 "tags": {"man_made": "pier", "floating": "yes"}},
+                {"type": "way", "id": 3, "bounds": {"minlat": 55.2064, "minlon": -6.2394, "maxlat": 55.2067, "maxlon": -6.2390},
+                 "tags": {"man_made": "pier", "floating": "yes"}},
+                {"type": "node", "id": 4, "lat": 55.2066, "lon": -6.2392,
+                 "tags": {"seamark:type": "rescue_station", "name": "HM Coastguard Search and Rescue"}},
+                {"type": "node", "id": 5, "lat": 55.2065, "lon": -6.2391,
+                 "tags": {"amenity": "ferry_terminal", "name": "Rathlin Island Ferry"}},
+                {"type": "node", "id": 6, "lat": 55.2065, "lon": -6.2390,
+                 "tags": {"amenity": "ferry_terminal", "name": "Rathlin Island Ferry Booking Office"}},
+            ]
+        }
+        res = mar.discover_marinas_region(fac, coast, region="uk")
+        self.assertEqual(len(res), 1)
+
+        # 2. Wet dock + Overture corroboration (rejects RNLI lifeboat station, accepts real marina)
+        coast2 = _coast_line(56.5560, -2.5838)
+        fac2 = {
+            "elements": [
+                {"type": "way", "id": 10, "bounds": {"minlat": 56.5556, "minlon": -2.5844, "maxlat": 56.5564, "maxlon": -2.5832},
+                 "tags": {"dock": "wet_dock", "name": "Arbroath Marina", "natural": "water"}},
+                {"type": "way", "id": 11, "bounds": {"minlat": 56.5558, "minlon": -2.5840, "maxlat": 56.5560, "maxlon": -2.5836},
+                 "tags": {"man_made": "pier", "floating": "yes"}},
+                {"type": "way", "id": 12, "bounds": {"minlat": 56.5559, "minlon": -2.5841, "maxlat": 56.5561, "maxlon": -2.5837},
+                 "tags": {"landuse": "industrial", "name": "Mackay Boat Builders"}},
+            ]
+        }
+        ov2 = {
+            "features": [
+                {"id": "rnli", "name": "RNLI Arbroath Lifeboat Station", "basic_category": "marina", "category": "marina",
+                 "confidence": 0.98, "lat": 56.5560, "lon": -2.5838},
+            ]
+        }
+        res2 = mar.discover_marinas_region(fac2, coast2, region="uk", overture_doc=ov2)
+        self.assertEqual([r["name"] for r in res2], ["Arbroath Marina"])
+
+    def test_french_mouillage_routed_to_moorings_not_marinas(self):
+        from open_anchorages import discover_moorings as dm
+
+        coast = _coast_line(48.2931, -4.4574)
+        fac = {
+            "elements": [
+                {"type": "way", "id": 50, "bounds": {"minlat": 48.2928, "minlon": -4.4578, "maxlat": 48.2935, "maxlon": -4.4570},
+                 "tags": {"leisure": "marina", "name": "Mouillage de Lanvéoc"}},
+            ]
+        }
+        self.assertEqual(mar.discover_marinas_region(fac, coast, region="fr"), [])
+        mres = dm.discover_moorings_region(fac, coast, fac_doc=fac, region="fr")
+        self.assertEqual([r["name"] for r in mres], ["Mouillage de Lanvéoc"])
+
+    def test_s57_enc_codes_mill_creek_boatyard_and_empty_coast_distance(self):
+        # 1. Official IHO S-57 codes: CATHAF=9 shipyard (NOT 11 bulk), CATSCF=3/5 (NOT 31 picnic / 33 guard);
+        #    for marinas CATSCF=1/2 (NOT 26 sewage pump-out).
+        coast = _coast_line(38.970, -76.480)
+        enc = {
+            "features": [
+                {"layer": "HRBFAC", "lat": 38.970, "lon": -76.480, "props": {"CATHAF": "['11']", "OBJNAM": "Coal Bulk Terminal"}},
+                {"layer": "HRBFAC", "lat": 38.971, "lon": -76.479, "props": {"CATHAF": "['9']", "OBJNAM": "Severn Shipyard"}},
+                {"layer": "SMCFAC", "lat": 38.972, "lon": -76.478, "props": {"CATSCF": "['31']", "OBJNAM": "Shore Picnic Area"}},
+                {"layer": "SMCFAC", "lat": 38.973, "lon": -76.477, "props": {"CATSCF": "['26']", "OBJNAM": "Pump-out Station"}},
+            ]
+        }
+        by_res = by.discover_boatyards_region({"elements": []}, coast, region="us", enc_doc=enc)
+        self.assertEqual([r["name"] for r in by_res], ["Severn Shipyard"])
+        mar_res = mar.discover_marinas_region({"elements": []}, coast, region="us", enc_doc=enc)
+        self.assertEqual(mar_res, [])
+
+        # 2. Explicit boatyard with "Creek" in name ("Mill Creek Boatyard") is preserved!
+        fac = {
+            "elements": [
+                {"type": "way", "id": 88, "bounds": {"minlat": 38.9698, "minlon": -76.4802, "maxlat": 38.9702, "maxlon": -76.4798},
+                 "tags": {"waterway": "boatyard", "name": "Mill Creek Boatyard"}},
+            ]
+        }
+        by_mc = by.discover_boatyards_region(fac, coast, region="us")
+        self.assertEqual([r["name"] for r in by_mc], ["Mill Creek Boatyard"])
+
+        # 3. Empty coast_doc {"lines": []} must report far from coast (1e9), not 0.0 m;
+        #    and empty record name gets name_source="fallback" in to_feature_collection.
+        cp_empty = fc.CoastProximity({"bbox": [0, 0, 1, 1], "lines": []})
+        self.assertGreater(cp_empty.dist_m(0.5, 0.5), 1e6)
+        self.assertGreater(cp_empty.bbox_dist_m((0.4, 0.4, 0.6, 0.6)), 1e6)
+        fcol = fc.to_feature_collection([{"lat": 0.5, "lon": 0.5, "name": "", "score": 4.0, "signals": ["a"]}], "marina")
+        self.assertEqual(fcol["features"][0]["properties"]["name_source"], "fallback")
+
+    def test_marina_chaining_split_compact_pier_basin_and_edge_coast_distance(self):
+        # 1. Single-linkage chaining between two distinct named marinas 240 m apart bridged by a pier cluster
+        #    must preserve BOTH distinct marinas instead of collapsing them into one pin!
+        coast = {
+            "lines": [{"kind": "coastline", "pts": [[50.858, -1.312], [50.865, -1.312]]}]
+        }
+        fac = {
+            "elements": [
+                {"type": "way", "id": 1, "bounds": {"minlat": 50.8600, "minlon": -1.3125, "maxlat": 50.8608, "maxlon": -1.3118},
+                 "tags": {"leisure": "marina", "name": "Port Hamble Marina"}},
+                # Bridge pier cluster sitting halfway between the two marinas (~120 m from each)
+                {"type": "way", "id": 2, "bounds": {"minlat": 50.8614, "minlon": -1.3124, "maxlat": 50.8618, "maxlon": -1.3120},
+                 "tags": {"man_made": "pier", "floating": "yes"}},
+                {"type": "way", "id": 3, "bounds": {"minlat": 50.8615, "minlon": -1.3124, "maxlat": 50.8619, "maxlon": -1.3120},
+                 "tags": {"man_made": "pier", "floating": "yes"}},
+                {"type": "way", "id": 4, "bounds": {"minlat": 50.8623, "minlon": -1.3125, "maxlat": 50.8631, "maxlon": -1.3118},
+                 "tags": {"leisure": "marina", "name": "Mercury Yacht Harbour"}},
+            ]
+        }
+        res = mar.discover_marinas_region(fac, coast, region="uk")
+        self.assertEqual(sorted(r["name"] for r in res), ["Mercury Yacht Harbour", "Port Hamble Marina"])
+
+        # 2. Compact 14-pier marina basin without floating=yes tags (e.g. Scrub Island / Leverick Bay)
+        #    must fire as pier_basin_dense!
+        coast_bvi = _coast_line(18.4665, -64.5241)
+        pier_els = [
+            {
+                "type": "way",
+                "id": 100 + k,
+                "bounds": {
+                    "minlat": 18.4660 + k * 0.00010,
+                    "minlon": -64.5245,
+                    "maxlat": 18.46605 + k * 0.00010,
+                    "maxlon": -64.5241,
+                },
+                "tags": {"man_made": "pier"},
+            }
+            for k in range(14)
+        ]
+        res_bvi = mar.discover_marinas_region({"elements": pier_els}, coast_bvi, region="bvi")
+        self.assertEqual(len(res_bvi), 1)
+        self.assertIn("pier_basin_dense", res_bvi[0]["signals"])
+
+    def test_boatyard_commercial_landuse_and_plural_marine_services_overture(self):
+        coast = _coast_line(26.8882, -82.0538)
+        fac = {
+            "elements": [
+                {"type": "way", "id": 201, "bounds": {"minlat": 26.8880, "minlon": -82.0540, "maxlat": 26.8885, "maxlon": -82.0535},
+                 "tags": {"landuse": "commercial", "name": "Riviera Boatyard"}},
+                {"type": "way", "id": 202, "bounds": {"minlat": 26.8881, "minlon": -82.0539, "maxlat": 26.8883, "maxlon": -82.0537},
+                 "tags": {"man_made": "pier"}},
+            ]
+        }
+        res = by.discover_boatyards_region(fac, coast, region="fl")
+        self.assertEqual([r["name"] for r in res], ["Riviera Boatyard"])
+
+        # Plural "Marine Services" on Overture storage_facility corroborated near coast
+        coast2 = _coast_line(26.8894, -82.2438)
+        ov = {
+            "features": [
+                {"id": "jr1", "name": "J&R Marine Services", "basic_category": "storage_facility",
+                 "category": "self_storage_facility", "confidence": 0.99, "lat": 26.8894, "lon": -82.2438},
+            ]
+        }
+        res2 = by.discover_boatyards_region({"elements": []}, coast2, region="fl", overture_doc=ov)
+        self.assertEqual([r["name"] for r in res2], ["J&R Marine Services"])
 
 
 if __name__ == "__main__":

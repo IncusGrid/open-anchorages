@@ -39,8 +39,8 @@ from open_anchorages.facility_common import (
 
 YARD_NAME_RE = re.compile(
     r"\b(boat\s*yard|ship\s*yard|dry\s*dock|drydock|haul[\s-]*out|travel[\s-]*lift|boat\s*lift|boat\s*works|"
-    r"shipwright|yacht\s*(service|repair|yard|refit|works)|marine\s*(repair|service|works|yard|railway)|"
-    r"boat\s*(repair|service|builders?|building|storage|care|refit)|hardstand|working\s+yard|"
+    r"shipwright|yacht\s*(services?|repairs?|yard|refit|works)|marine\s*(repairs?|services?|works|yard|railway)|"
+    r"boat\s*(repairs?|services?|builders?|building|storage|care|refit)|hardstand|working\s+yard|"
     r"werft|bootswerft|schiffswerft|chantier\s+naval|car[eé]nage|cantiere|cantieri|"
     r"astillero|varadero|καρν[αά]γιο|ναυπηγε[ιί]ο|brodogradili[sš]te|scheepswerf|"
     r"jachtwerf|b[aå]tvarv|varv|estaleiro|tersane|refit)\b",
@@ -54,9 +54,9 @@ MARINE_IND_RE = re.compile(
 NON_YARD_RE = re.compile(
     r"\b(yacht\s+broker|brokerage|charter|sailing\s+school|seamanship|training\s+cent|dive\s+shop|"
     r"kayak|canoe|paddle|surf|jet\s*ski|dinghy|chandlery|sailmaker|upholstery|canvas|"
-    r"restaurant|cafe|pub|inn|bar|lounge|hotel|resort|museum|youth|water\s*taxi|"
+    r"restaurant|cafe|pub|hotel|resort|museum|youth|water\s*taxi|"
     r"ferry\s+slip|car\s+ferry|boat\s+ramp|launch\s+ramp|public\s+ramp|trailerhelling|"
-    r"state\s+park|marine\s+park|technology\s+park|landing\s+park|creek|river|stream|"
+    r"state\s+park|marine\s+park|technology\s+park|landing\s+park|"
     r"container\s+terminal|cargo\s+terminal|bulk\s+terminal|oil\s+terminal|cruise\s+terminal|"
     r"sand\s+terminal|waste\s+oil|shipping\s+center|shipping\s*&\s*trading|port\s+of\s+|"
     r"parking|health\s*cent(er|re)?|fitness|gym|clinic|medical|theater|theatre|cinema|"
@@ -68,6 +68,9 @@ NON_YARD_RE = re.compile(
     r"navy\s+yard|hmnb|rnzn|calliope|construction|wynyard\s+wharf|outboards?)\b",
     re.I,
 )
+# Geographic/hospitality words (e.g. "Mill Creek Boatyard", "River Yard", "Sandbar Boatyard") that
+# only reject non-explicit / non-yard-named features, never explicit boatyards.
+SOFT_NON_YARD_RE = re.compile(r"\b(creek|river|stream|inn|bar|lounge)\b", re.I)
 
 
 GENERIC_YARD_NAME_RE = re.compile(
@@ -167,7 +170,7 @@ def extract_overture_boatyards(overture_doc, coast, wf_tree=None, wf_cos=1.0, s2
         lat, lon = float(f["lat"]), float(f["lon"])
         cd = coast.dist_m(lat, lon)
         nd = coast.nav_dist_m(lat, lon)
-        if cd > 165.0 or nd > 500.0:
+        if cd > 220.0 or nd > 550.0:
             continue
 
         has_wf = False
@@ -176,25 +179,28 @@ def extract_overture_boatyards(overture_doc, coast, wf_tree=None, wf_cos=1.0, s2
         has_s2_hardstand = bool(s2_hardstand_fn(lat, lon)) if s2_hardstand_fn is not None else False
 
         has_strong_name = bool(STRONG_OVERTURE_YARD_RE.search(raw_nm))
-        is_marina_yard = bcat == "marina" and bool(YARD_NAME_RE.search(raw_nm))
+        is_marina_yard = (bcat == "marina" or cat == "boat_service") and bool(YARD_NAME_RE.search(raw_nm))
         is_storage_yard = (
             bcat == "storage_facility"
-            and cat in ("boat_storage_facility", "self_storage_facility", "automotive_storage_facility")
+            and cat in ("storage_facility", "boat_storage_facility", "self_storage_facility", "automotive_storage_facility")
             and bool(YARD_NAME_RE.search(raw_nm))
         )
 
         sigs = ["overture_boatyard"]
         admit = False
         score = 0.0
-        if has_strong_name and cd <= 165.0 and (has_wf or has_s2_hardstand or (conf >= 0.65 and cd <= 105.0 and nd <= 350.0)):
+        if has_strong_name and (
+            (cd <= 165.0 and (has_wf or has_s2_hardstand or (conf >= 0.65 and cd <= 105.0 and nd <= 350.0)))
+            or (cd <= 190.0 and nd <= 350.0 and conf >= 0.75)
+        ):
             admit = True
             score = 3.85 if (has_wf or has_s2_hardstand) else 3.72
             sigs.append("yard_name")
-        elif is_marina_yard and cd <= 120.0 and conf >= 0.65 and has_wf:
+        elif is_marina_yard and cd <= 120.0 and conf >= 0.60 and has_wf:
             admit = True
             score = 3.80
             sigs.append("marina_yard_name")
-        elif is_storage_yard and cd <= 160.0 and conf >= 0.55 and (cd <= 60.0 or has_wf or has_s2_hardstand):
+        elif is_storage_yard and cd <= 220.0 and conf >= 0.65 and (cd <= 100.0 or has_wf or has_s2_hardstand or conf >= 0.90):
             admit = True
             score = 3.70
             sigs.append("boat_storage")
@@ -280,7 +286,8 @@ def extract_enc_boatyards(enc_doc, coast):
                     "is_explicit": True, "osm_ref": f"enc/{f.get('cell','')}/{layer}", "tags": props,
                 }
             )
-        elif layer == "HRBFAC" and any(c in props.get("CATHAF", "") for c in ("'11'", '"11"')):
+        # Official IHO S-57 CATHAF=9 is shipyard (11 is bulk terminal!)
+        elif layer == "HRBFAC" and any(c in props.get("CATHAF", "") for c in ("'9'", '"9"', " 9", "[9")):
             out.append(
                 {
                     "lat": lat, "lon": lon, "diag_m": 80.0, "bounds": (lon, lat, lon, lat),
@@ -291,8 +298,8 @@ def extract_enc_boatyards(enc_doc, coast):
             )
         elif layer == "SMCFAC":
             cat = props.get("CATSCF", "")
-            # S-57 CATSCF: 3/31=boat hoist, 5=boatyard, 33=repair
-            if any(f"'{c}'" in cat for c in ("3", "5", "31", "33")):
+            # Official IHO S-57 CATSCF: 3=boat hoist, 5=boatyard (31=picnic area, 33=guard/security!)
+            if any(f"'{c}'" in cat or f'"{c}"' in cat for c in ("3", "5")):
                 out.append(
                     {
                         "lat": lat, "lon": lon, "diag_m": 50.0, "bounds": (lon, lat, lon, lat),
@@ -419,7 +426,7 @@ def score_boatyard_element(el, coast_dist_m, nav_dist_m):
             score = max(score, 3.2)
         signals.append(f"osm_industrial_{industrial}")
         anchor_priority = max(anchor_priority, 4)
-    elif landuse == "industrial" and coast_dist_m <= 160.0 and (
+    elif landuse in ("industrial", "commercial") and coast_dist_m <= 160.0 and (
         MARINE_IND_RE.search(name) or MARINE_IND_RE.search(website)
     ):
         score = max(score, 3.55)
@@ -536,7 +543,7 @@ def score_boatyard_element(el, coast_dist_m, nav_dist_m):
     if not signals:
         return None
 
-    if not is_explicit_yard and NON_YARD_RE.search(name):
+    if not is_explicit_yard and (NON_YARD_RE.search(name) or SOFT_NON_YARD_RE.search(name)):
         return None
 
     if name:
@@ -746,3 +753,60 @@ def discover_boatyards_region(
             }
         )
     return out
+
+
+def run_benchmark(cache_dir, out_dir, ref_path, match_m=450.0, min_score=3.65):
+    regions = json.loads(REGIONS_PATH.read_bytes())
+    cache = pathlib.Path(cache_dir)
+    out = pathlib.Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+
+    all_records = []
+    all_refs = []
+    print(f"{'Region':22s} | {'Ref':>4s} {'Gen':>4s} {'Rat':>5s} | {'Recall':>7s} {'Prec':>6s} {'Med':>5s} {'Disp':>4s} {'Miss':>4s}")
+    print("-" * 82)
+    for reg, bbox in regions.items():
+        fp = cache / f"{reg}_facilities.json"
+        cp = cache / f"{reg}_coast.json"
+        if not fp.exists():
+            print(f"{reg:22s} | [missing cache]")
+            continue
+        fac_doc = json.loads(fp.read_bytes())
+        coast_doc = json.loads(cp.read_bytes()) if cp.exists() else {}
+        ep = cache / f"{reg}_enc.json"
+        enc_doc = json.loads(ep.read_bytes()) if ep.exists() else None
+        pp = cache / f"{reg}_places.json"
+        places_doc = json.loads(pp.read_bytes()) if pp.exists() else None
+        op = cache / f"{reg}_overture.json"
+        overture_doc = json.loads(op.read_bytes()) if op.exists() else None
+        recs = discover_boatyards_region(
+            fac_doc,
+            coast_doc,
+            region=reg,
+            min_score=min_score,
+            enc_doc=enc_doc,
+            places_doc=places_doc,
+            overture_doc=overture_doc,
+        )
+        fc = to_feature_collection(recs, "boatyard", disambiguate_direct=True)
+        (out / f"{reg}_boatyards.geojson").write_text(json.dumps(fc, indent=1))
+        refs = load_ref(ref_path, "boatyard", bbox=bbox)
+        ev = evaluate_set(fc["features"], refs, match_m=match_m)
+        print(
+            f"{reg:22s} | {ev['ref']:4d} {ev['gen']:4d} {ev['ratio']:4.2f}x "
+            f"| {ev['recall']*100:6.1f}% {ev['precision']*100:5.1f}% {ev['median_m']:4.0f}m "
+            f"{len(ev['displaced']):4d} {len(ev['misses']):4d}"
+        )
+        all_records.extend(recs)
+        all_refs.extend(refs)
+
+    all_fc = to_feature_collection(all_records, "boatyard", disambiguate_direct=True)
+    (out / "all_boatyards.geojson").write_text(json.dumps(all_fc, indent=1))
+    tot = evaluate_set(all_fc["features"], all_refs, match_m=match_m)
+    print("-" * 82)
+    print(
+        f"{'TOTAL 10 REGIONS':22s} | {tot['ref']:4d} {tot['gen']:4d} {tot['ratio']:4.2f}x "
+        f"| {tot['recall']*100:6.1f}% {tot['precision']*100:5.1f}% {tot['median_m']:4.0f}m "
+        f"{len(tot['displaced']):4d} {len(tot['misses']):4d}"
+    )
+    return tot

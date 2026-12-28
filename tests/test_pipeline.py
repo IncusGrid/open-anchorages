@@ -268,6 +268,43 @@ class GlobalTilingAndVerifierTests(unittest.TestCase):
             self.assertRegex(nm, r"^Palaió Tríkeri \([NESW]{1,3}\)$")
         self.assertEqual(feats[3]["properties"]["name"], "Palaió Tríkeri")
 
+    def test_bay_key_filters_beaches_and_folds_names(self):
+        self.assertEqual(
+            pipeline.bay_key("osm_named_bay", (0, 0, "Cala Mitjana", {"id": "node/1", "bay": True})),
+            "cala mitjana",
+        )
+        self.assertIsNone(
+            pipeline.bay_key("osm_named_bay", (0, 0, "Playa Larga", {"id": "node/2", "bay": False}))
+        )
+        self.assertIsNone(
+            pipeline.bay_key("gn_bay_cove", (0, 0, "Carot Bay Beach", {"id": "gn/2", "feature_code": "BCH"}))
+        )
+
+    def test_water_geodesic_suppress_narrow_bay_merge_requires_ais_or_chart(self):
+        class _OpenWaterCoast:
+            def __init__(self):
+                self.mask = np.zeros((5, 20), dtype=np.uint8)
+                self.nav_mask = self.mask
+                self.cells = np.array([[2, 1], [2, 10]], dtype=np.int32)
+            def visible(self, i, j): return True
+            def visible_nav(self, i, j): return True
+
+        coast = _OpenWaterCoast()
+        score = np.array([0.8, 0.75], dtype=np.float32)
+        bays_diff = {0: ({"bay a"}, {"bay a"}), 1: ({"bay b"}, {"bay b"})}
+        bays_same = {0: ({"bay a"}, {"bay a"}), 1: ({"bay a"}, {"bay a"})}
+        props_ais = {
+            0: (10.0, [], {"merge_m": 1000, "families": ["B", "D"]}),
+            1: (8.0, [], {"merge_m": 1000, "families": ["B", "D"]}),
+        }
+        props_cd = {
+            0: (10.0, [], {"merge_m": 1000, "families": ["B", "D"]}),
+            1: (8.0, [], {"merge_m": 1000, "families": ["C", "D"]}),
+        }
+        self.assertEqual([p[0] for p in pipeline.water_geodesic_suppress(coast, props_ais, score, bays_diff)], [0, 1])
+        self.assertEqual([p[0] for p in pipeline.water_geodesic_suppress(coast, props_cd, score, bays_diff)], [0])
+        self.assertEqual([p[0] for p in pipeline.water_geodesic_suppress(coast, props_ais, score, bays_same)], [0])
+
 
 if __name__ == "__main__":
     unittest.main()

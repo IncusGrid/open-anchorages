@@ -78,8 +78,20 @@ INDUSTRIAL_LIGHT_INFO_RE = re.compile(
     r"\b(chimney|power\s*plant|refinery|oil|pipeline|private\s*light|bridge|sewer|outfall|tanker|cargo|ferry\s+berth)\b",
     re.I,
 )
-NAVAL_EXCL_RE = re.compile(r"\b(navy|naval|military|warship|coast\s*guard|submarine|arsenal)\b", re.I)
+NAVAL_EXCL_RE = re.compile(r"\b(navy|naval|military|warship|submarine|arsenal)\b", re.I)
 MARINA_LIGHT_INFO_RE = re.compile(r"\b(marina|harbou?r|yacht|small\s+craft|basin)\b", re.I)
+MOORING_FIELD_ONLY_NAME_RE = re.compile(
+    r"^(mouillage(\s+(de|du|des|d'))|zone\s+de\s+mouillage|zmel\b|champ\s+de\s+bou[eé]es|"
+    r"bojenfeld|campo\s+de\s+boyas|camp\s+de\s+boies|mooring\s+field)\b",
+    re.I,
+)
+OVERTURE_MARINA_EXCL_RE = re.compile(
+    r"\b(lifeboat|rnli|rescue\s+station|coast\s*guard|boat\s+tour|boat\s+tours|cruises?|charter|"
+    r"rental|hire|broker|dealer|sales|shop|store|chandlery|hotel|resort|apartments?|condo|"
+    r"park\b|restaurant|cafe|bar|pub|clubhouse|association\s*\(office\)|office\b|government|"
+    r"administration|institut|school|academy|museum|diving|surf|kayak|canoe|ferry|cargo|container|navy|naval)\b",
+    re.I,
+)
 NON_MARINA_ALWAYS_RE = re.compile(
     r"\b(scouting|zeeverkenners|sea\s*scouts?|waterscout|camping|campground|"
     r"mobile\s+home|mhp\b|veld\s*\d+)\b|^priv[eé]$|^private$|^\d{4,6}\s+marina$",
@@ -92,9 +104,14 @@ FINGER_PIER_NAME_RE = re.compile(r"^([A-Z]\d?|pantal[aà].*|pontoon.*|dock\s*[a-
 
 
 def build_commercial_filter(elements):
-    """Build a fast predicate identifying commercial/cargo/cruise/ferry/naval/oil-terminal zones."""
-    comm_pts = []
+    """Build fast predicates identifying commercial/cargo/cruise/ferry/naval/oil-terminal zones.
+
+    Distinguishes heavy commercial/military/cargo ports from neighbouring light industrial
+    workshops/boatyards and small island ferry terminals co-located with floating-pontoon marinas.
+    """
+    heavy_pts = []
     ferry_pts = []
+    _HEAVY_IND = {"port", "oil", "refinery", "cargo", "container", "coal", "steel", "chemical", "power"}
     for el in elements:
         tg = el.get("tags") or {}
         if not tg:
@@ -104,26 +121,26 @@ def build_commercial_filter(elements):
             continue
         lat, lon, diag_m, _ = pos
         op_nm = f"{tg.get('operator', '')} {tg.get('name', '')}"
+        ind_val = (tg.get("industrial") or "").strip().lower()
         if (
             tg.get("harbour") in ("commercial", "ferry", "military", "industrial")
             or tg.get("seamark:harbour:category") in ("cargo", "container", "roro", "tanker", "ferry", "military", "passenger")
             or tg.get("seamark:mooring:category") in ("dolphin", "bollard")
-            or tg.get("mooring") == "commercial"
-            or tg.get("landuse") in ("industrial", "military")
-            or tg.get("industrial")
+            or tg.get("landuse") == "military"
+            or ind_val in _HEAVY_IND
             or tg.get("military")
             or NAVAL_EXCL_RE.search(op_nm)
             or COMMERCIAL_ONLY_RE.search(op_nm)
         ):
-            comm_pts.append((lat, lon, diag_m))
+            heavy_pts.append((lat, lon, diag_m))
         if tg.get("amenity") == "ferry_terminal":
             ferry_pts.append((lat, lon))
 
-    def is_commercial(lat, lon):
-        for clat, clon, cdiag in comm_pts:
+    def is_commercial(lat, lon, allow_ferry=False):
+        for clat, clon, cdiag in heavy_pts:
             if hav_m(lat, lon, clat, clon) <= max(280.0, min(600.0, cdiag * 0.55)):
                 return True
-        if sum(1 for flat, flon in ferry_pts if hav_m(lat, lon, flat, flon) <= 350.0) >= 2:
+        if not allow_ferry and sum(1 for flat, flon in ferry_pts if hav_m(lat, lon, flat, flon) <= 350.0) >= 2:
             return True
         return False
 
@@ -226,11 +243,20 @@ def extract_pier_clusters(elements, coast, is_commercial=None):
         #   - Smaller compact pier clusters (>= 4 piers) still act as strong corroborators when paired
         #     with a marina name, yacht club, boat storage, slipway, or harbour tag.
         n_moor = sum(1 for p in grp if p["mooring"])
-        # Standalone uncorroborated pier basins require >= 5 explicit floating marina pontoons
-        # OR >= 4 lettered/pontoon yacht finger piers (A, B, C, D, Pantalà, Dock A — never Wharf/Berth/Cruise!).
+        # Standalone uncorroborated pier basins require >= 5 explicit floating marina pontoons,
+        # OR >= 4 lettered/pontoon yacht finger piers (A, B, C, D, Pantalà, Dock A),
+        # OR a tightly packed marina-scale finger-pier network (>= 12 piers inside <= 280 m span
+        # with >= 260 m total pier length — compact basin geometry, never sparse backyard docks).
         dense_marina_scale = (
             (cnt >= 5 and n_float >= 5 and max_len >= 22.0 and span_m <= 420.0)
             or (cnt >= 4 and n_named_finger >= 4 and max_len >= 22.0 and span_m <= 420.0)
+            or (
+                cnt >= 12
+                and max_len >= 20.0
+                and total_len >= 260.0
+                and span_m <= 340.0
+                and (cnt / max(1.0, span_m / 100.0)) >= 5.0
+            )
         )
         corrob_cluster = (
             (cnt >= 4 and max_len >= 25.0 and total_len >= 120.0 and span_m <= 360.0)
@@ -244,7 +270,7 @@ def extract_pier_clusters(elements, coast, is_commercial=None):
         nd = coast.nav_dist_m(clat, clon)
         if nd > (220.0 if dense_marina_scale else 500.0):
             continue
-        if dense_marina_scale and is_commercial is not None and is_commercial(clat, clon):
+        if dense_marina_scale and is_commercial is not None and is_commercial(clat, clon, allow_ferry=(n_float >= 3 or cnt >= 12)):
             continue
         sc = 3.65 if dense_marina_scale else 2.55
         basins.append(
@@ -332,13 +358,22 @@ def score_marina_element(el, coast_dist_m, nav_dist_m):
         leisure == "marina"
         or harbour in ("marina", "yacht")
         or (seamark == "harbour" and sm_cat in ("marina", "marina_no_facilities", "yacht_harbour"))
+        or (dock == "wet_dock" and bool(name and MARINA_NAME_RE.search(name)))
     )
+    # Route explicitly named buoy/mooring fields (e.g. French "Mouillage de Lanvéoc") to discover_moorings
+    if leisure == "marina" and name and MOORING_FIELD_ONLY_NAME_RE.search(name) and sm_cat not in ("marina", "yacht_harbour"):
+        return None
 
-    # Hard negative filters (global physical & semantic guards)
-    if coast_dist_m > 550.0:
+    # Hard negative filters (global physical & semantic guards).
+    # Charted `seamark:type=harbour` marinas on wide tidal rivers/estuaries (e.g. Hudson/Tappan Zee
+    # where the river centerline sits >1.5 km from the bank) allow up to 3.5 km from centerline.
+    is_charted_marina = seamark == "harbour" and sm_cat in ("marina", "yacht_harbour")
+    if coast_dist_m > (3500.0 if is_charted_marina else 550.0):
         return None
     # Reject narrow inland urban canal marinas > 900 m from sea/estuary/fairway/major lake/river
-    if nav_dist_m > 900.0 and not (seamark == "harbour" and sm_cat in ("marina", "yacht_harbour")):
+    # (allow up to 1,300 m for explicit coastal/lagoon marinas sitting right on water <= 350 m from shore)
+    nav_cap = 3500.0 if is_charted_marina else (1300.0 if (is_explicit_marina and coast_dist_m <= 350.0) else 900.0)
+    if nav_dist_m > nav_cap:
         return None
 
     # Always reject commercial/ferry/cruise/military ports even if mis-tagged leisure=marina
@@ -430,7 +465,16 @@ def score_marina_element(el, coast_dist_m, nav_dist_m):
         signals.append(f"club_{club}")
         anchor_priority = max(anchor_priority, 1)
 
-    if waterway == "dock" and dock not in ("drydock", "floating", "graving", "tidal"):
+    if dock == "wet_dock":
+        if name and MARINA_NAME_RE.search(name):
+            score = max(score, 3.85)
+            signals.append("osm_wet_dock_marina")
+            anchor_priority = max(anchor_priority, 4)
+        else:
+            score = max(score, 2.2)
+            signals.append("waterway_dock")
+            anchor_priority = max(anchor_priority, 2)
+    elif waterway == "dock" and dock not in ("drydock", "floating", "graving", "tidal"):
         score = max(score, 1.8)
         signals.append("waterway_dock")
         anchor_priority = max(anchor_priority, 2)
@@ -507,8 +551,8 @@ def extract_enc_marinas(enc_doc, coast):
                 )
         elif layer == "SMCFAC":
             cat = props.get("CATSCF", "")
-            # S-57 CATSCF: 1=visitor's berth, 2=nautical club, 26=marina/small-craft facility
-            if any(f"'{c}'" in cat for c in ("1", "2", "26")):
+            # Official IHO S-57 CATSCF: 1=visitor's berth, 2=nautical club (26 is sewage pump-out!)
+            if any(f"'{c}'" in cat or f'"{c}"' in cat for c in ("1", "2")):
                 out.append(
                     {
                         "lat": lat, "lon": lon, "diag_m": 60.0,
@@ -553,7 +597,9 @@ def extract_enc_marinas(enc_doc, coast):
             clon = sum(p[1] for p in g) / len(g)
             cd = coast.dist_m(clat, clon)
             nd = coast.nav_dist_m(clat, clon)
-            if cd > 450.0 or nd > 600.0:
+            # Official hydrographic S-57 ENC charts exclusively cover navigable waterways; allow up to
+            # 3.5 km from coarse OSM river centerlines on wide tidal rivers/estuaries (e.g. Hudson, Wando).
+            if cd > 3500.0 or nd > 3500.0:
                 continue
             out.append(
                 {
@@ -642,10 +688,8 @@ def extract_breakwater_harbours(elements, piers, coast, is_commercial=None):
             )
 
     out = []
-    # Path 1 & 2: Breakwater + entrance light (corroborated) OR Breakwater + enclosed concrete piers
+    # Path 1 & 2: Breakwater + entrance light (corroborated) OR Breakwater + enclosed concrete/floating piers
     for bw in breakwaters:
-        if is_commercial(bw["lat"], bw["lon"]):
-            continue
         near_lights = [l for l in lights if hav_m(bw["lat"], bw["lon"], l["lat"], l["lon"]) <= 165.0]
         near_piers_all = [
             p for p in piers
@@ -654,12 +698,16 @@ def extract_breakwater_harbours(elements, piers, coast, is_commercial=None):
             and hav_m(bw["lat"], bw["lon"], p["lat"], p["lon"]) <= 165.0
         ]
         area_piers = [p for p in near_piers_all if p["area"] and p["diag_m"] >= 25.0]
+        float_piers = [p for p in near_piers_all if p["floating"]]
         area_pier_len = sum(p["diag_m"] for p in area_piers)
         # Require >= 1 actual inner pier (>= 15 m) so open MPA rocky coves with stub groynes
         # (e.g. Porticciolo / Tavolara) never trigger without inner berthing piers.
         has_light_basin = bool(near_lights) and bool(near_piers_all)
         has_concrete_basin = (not bw["is_rock"]) and bw["diag_m"] >= 65.0 and len(area_piers) >= 2 and area_pier_len >= 80.0
-        if not (has_light_basin or has_concrete_basin):
+        has_floating_basin = len(float_piers) >= 2
+        if not (has_light_basin or has_concrete_basin or has_floating_basin):
+            continue
+        if is_commercial(bw["lat"], bw["lon"], allow_ferry=has_floating_basin):
             continue
 
         # Place representative pin INSIDE the sheltered harbour basin (weight inner piers 2x
@@ -772,24 +820,190 @@ def extract_breakwater_harbours(elements, piers, coast, is_commercial=None):
     return out
 
 
-def discover_marinas_region(fac_doc, coast_doc, region="", min_score=3.4, enc_doc=None, places_doc=None):
+def extract_overture_marinas(overture_doc, coast, piers, elements, enc_marinas=None, is_commercial=None):
+    """Extract waterfront-corroborated Marina/Harbour candidates & names from Overture Maps Places
+    (`CDLA-Permissive-2.0`). Never fires standalone on land: requires nearby physical waterfront
+    marina infrastructure (piers, floating pontoons, breakwaters, or ENC marina/pontoon features)."""
+    if not overture_doc:
+        return []
+    from open_anchorages.facility_common import _GREEK_LATIN, is_latin_text
+
+    bw_pts = []
+    for el in elements:
+        if (el.get("tags") or {}).get("man_made") == "breakwater":
+            pos = element_pos(el)
+            if pos and 45.0 <= pos[2] <= 600.0:
+                bw_pts.append((pos[0], pos[1]))
+    enc_pts = [(e["lat"], e["lon"]) for e in (enc_marinas or [])]
+
+    out = []
+    for f in overture_doc.get("features") or []:
+        bcat = (f.get("basic_category") or "").strip().lower()
+        cat = (f.get("category") or "").strip().lower()
+        conf = float(f.get("confidence") or 0.0)
+        if conf < 0.50:
+            continue
+        raw_nm = (f.get("name_en") or f.get("name") or "").strip()
+        if not raw_nm:
+            continue
+        nm_lat = raw_nm if is_latin_text(raw_nm) else raw_nm.translate(_GREEK_LATIN)
+        nm = clean_facility_name(nm_lat)
+        if not is_usable_facility_name(nm):
+            continue
+        is_marina_cat = bcat == "marina" or cat == "marina"
+        is_named_marina_alt = (
+            not is_marina_cat
+            and conf >= 0.85
+            and bool(MARINA_NAME_RE.search(nm))
+            and (bcat in ("vehicle_service", "geographic_entities", "storage_facility", "sport_or_recreation_club") or cat in ("boat_service", "sailing_club", "yacht_club", "geographic_entities", "storage_facility"))
+        )
+        if not (is_marina_cat or is_named_marina_alt):
+            continue
+        if (
+            OVERTURE_MARINA_EXCL_RE.search(nm)
+            or NON_MARINA_ALWAYS_RE.search(nm)
+            or COMMERCIAL_ONLY_RE.search(nm)
+            or NON_MARINA_POI_RE.search(nm)
+            or YARD_ONLY_RE.search(nm)
+            or PADDLE_ONLY_RE.search(nm)
+            or MOORING_FIELD_ONLY_NAME_RE.search(nm)
+        ):
+            continue
+        lat, lon = float(f["lat"]), float(f["lon"])
+        cd = coast.dist_m(lat, lon)
+        nd = coast.nav_dist_m(lat, lon)
+        # Check physical waterfront corroboration within 260 m
+        near_piers = [p for p in piers if hav_m(lat, lon, p["lat"], p["lon"]) <= 260.0]
+        n_float = sum(1 for p in near_piers if p["floating"])
+        has_bw = any(hav_m(lat, lon, bla, blo) <= 260.0 for bla, blo in bw_pts)
+        has_enc = any(hav_m(lat, lon, ela, elo) <= 300.0 for ela, elo in enc_pts)
+        if is_named_marina_alt:
+            if not (len(near_piers) >= 2 or n_float >= 1 or has_bw or has_enc):
+                continue
+        elif not (len(near_piers) >= 2 or n_float >= 1 or has_bw or has_enc):
+            continue
+        # Require >= 0.65 confidence unless corroborated by >= 3 floating pontoons or ENC
+        if conf < 0.65 and not (n_float >= 3 or has_enc):
+            continue
+        cd_cap = 320.0 if (conf >= 0.85 and len(near_piers) >= 3) else 280.0
+        nd_cap = 1100.0 if (conf >= 0.85 and len(near_piers) >= 3) else 550.0
+        if not has_enc and (cd > cd_cap or nd > nd_cap):
+            continue
+        if is_commercial is not None and is_commercial(
+            lat, lon, allow_ferry=(n_float >= 2 or len(near_piers) >= 3 or has_enc or conf >= 0.85)
+        ):
+            continue
+        # Snap pin to water-side pier centroid if piers exist nearby so pin sits in the basin, not office
+        if near_piers:
+            plat = sum(p["lat"] for p in near_piers) / len(near_piers)
+            plon = sum(p["lon"] for p in near_piers) / len(near_piers)
+        else:
+            plat, plon = lat, lon
+        out.append(
+            {
+                "lat": plat,
+                "lon": plon,
+                "diag_m": 60.0,
+                "bounds": (plon, plat, plon, plat),
+                "name": nm,
+                "score": 3.75,
+                "signals": ["overture_marina"],
+                "anchor_priority": 2,
+                "coast_dist_m": coast.dist_m(plat, plon),
+                "nav_dist_m": coast.nav_dist_m(plat, plon),
+                "is_explicit": True,
+                "is_pier_basin": False,
+                "osm_ref": f"overture/{f.get('id', '')}",
+                "tags": {"overture_confidence": conf},
+            }
+        )
+    return out
+
+
+def _split_chained_marina_clusters(clusters, min_seed_sep_m=185.0):
+    """Break single-linkage waterfront chaining (e.g. Hamble River, Annapolis Spa Creek,
+    Monnickendam, Auckland Wynyard) when union-find merges multiple distinct named explicit
+    marinas into a single long cluster, without ever inventing new clusters from unnamed piers."""
+    from open_anchorages.facility_common import norm_tokens
+
+    split_out = []
+    for grp in clusters:
+        if len(grp) <= 1:
+            split_out.append(grp)
+            continue
+        named_explicit = [
+            it for it in grp
+            if it["is_explicit"] and is_usable_facility_name(it["name"]) and norm_tokens(it["name"])
+        ]
+        if len(named_explicit) < 2:
+            split_out.append(grp)
+            continue
+        # Pick distinct named explicit marina seeds (prioritizing OSM leisure/seamark polygons over Overture)
+        named_explicit.sort(
+            key=lambda x: (
+                "overture_marina" in x["signals"],
+                -x["anchor_priority"],
+                -x["score"],
+                -x["diag_m"],
+            )
+        )
+        seeds = []
+        seed_toks = []
+        for cand in named_explicit:
+            ct = norm_tokens(cand["name"])
+            dup = False
+            for s, st in zip(seeds, seed_toks):
+                d = hav_m(cand["lat"], cand["lon"], s["lat"], s["lon"])
+                if d < min_seed_sep_m or (ct == st and d <= 420.0):
+                    dup = True
+                    break
+            if not dup:
+                seeds.append(cand)
+                seed_toks.append(ct)
+        if len(seeds) < 2:
+            split_out.append(grp)
+            continue
+        # Assign every item in the chained cluster to its closest distinct named marina seed
+        buckets = [[] for _ in seeds]
+        for it in grp:
+            it_toks = norm_tokens(it["name"])
+            best_i = min(
+                range(len(seeds)),
+                key=lambda k: (
+                    hav_m(it["lat"], it["lon"], seeds[k]["lat"], seeds[k]["lon"])
+                    - (180.0 if (it_toks and (it_toks & seed_toks[k])) else 0.0)
+                ),
+            )
+            buckets[best_i].append(it)
+        for b in buckets:
+            if b:
+                split_out.append(b)
+    return split_out
+
+
+def discover_marinas_region(fac_doc, coast_doc, region="", min_score=3.4, enc_doc=None, places_doc=None, overture_doc=None):
     coast = CoastProximity(coast_doc)
     namer = SpatialNamer(fac_doc, places_doc)
     elements = fac_doc.get("elements", [])
     is_commercial = build_commercial_filter(elements)
     pier_idx, piers, pier_basins = extract_pier_clusters(elements, coast, is_commercial=is_commercial)
+    enc_marinas = extract_enc_marinas(enc_doc, coast)
+    overture_marinas = extract_overture_marinas(
+        overture_doc, coast, piers, elements, enc_marinas=enc_marinas, is_commercial=is_commercial
+    )
 
     items = (
         list(pier_basins)
         + extract_breakwater_harbours(elements, piers, coast, is_commercial=is_commercial)
-        + extract_enc_marinas(enc_doc, coast)
+        + enc_marinas
+        + overture_marinas
     )
     for el in elements:
         pos = element_pos(el)
         if pos is None:
             continue
-        cd = coast.dist_m(pos[0], pos[1])
-        nd = coast.nav_dist_m(pos[0], pos[1])
+        cd = coast.bbox_dist_m(pos[3])
+        nd = coast.bbox_nav_dist_m(pos[3])
         cand = score_marina_element(el, cd, nd)
         if cand is not None:
             # Corroborate waterfront clubs/named marinas with nearby pier geometry!
@@ -807,7 +1021,7 @@ def discover_marinas_region(fac_doc, coast_doc, region="", min_score=3.4, enc_do
                         cand["anchor_priority"] = 3
             items.append(cand)
 
-    clusters = cluster_candidates(items, merge_m=155.0, same_name_m=360.0)
+    clusters = _split_chained_marina_clusters(cluster_candidates(items, merge_m=155.0, same_name_m=360.0))
     out = []
     for grp in clusters:
         all_sigs = set()
@@ -823,7 +1037,9 @@ def discover_marinas_region(fac_doc, coast_doc, region="", min_score=3.4, enc_do
         # Count orthogonal evidence families (treating OSM leisure, Seamark harbour, Pier geometry,
         # Harbourmaster/SCF, Sailing Club, and Marina Naming as distinct layers)
         fams = 0
-        if "osm_leisure_marina" in all_sigs or "osm_harbour_marina" in all_sigs:
+        if "osm_leisure_marina" in all_sigs or "osm_harbour_marina" in all_sigs or "osm_wet_dock_marina" in all_sigs:
+            fams += 1
+        if "overture_marina" in all_sigs:
             fams += 1
         if has_seamark_marina or "seamark_harbour_gen" in all_sigs:
             fams += 1
@@ -849,7 +1065,7 @@ def discover_marinas_region(fac_doc, coast_doc, region="", min_score=3.4, enc_do
         # (eliminates empty Croatian anchorage coves mis-tagged as a lone leisure=marina node!)
         named = [x for x in grp if x["name"]]
         max_diag = max(x["diag_m"] for x in grp)
-        has_infra = bool(all_sigs & {"pier_basin_dense", "pier_cluster", "nearby_piers", "harbourmaster", "marina_metadata", "seamark_scf_berth", "marine_fuel", "amenity_boat_storage", "enc_hrbfac_marina", "enc_smcfac_marina", "enc_ponton_basin", "breakwater_harbour_basin", "harbour_entrance_light", "seamark_harbour_marina", "seamark_harbour_marina_no_facilities", "seamark_harbour_yacht_harbour"})
+        has_infra = bool(all_sigs & {"pier_basin_dense", "pier_cluster", "nearby_piers", "harbourmaster", "marina_metadata", "seamark_scf_berth", "marine_fuel", "amenity_boat_storage", "enc_hrbfac_marina", "enc_smcfac_marina", "enc_ponton_basin", "breakwater_harbour_basin", "harbour_entrance_light", "seamark_harbour_marina", "seamark_harbour_marina_no_facilities", "seamark_harbour_yacht_harbour", "osm_wet_dock_marina", "overture_marina"})
         if all_sigs <= {"osm_leisure_marina"} and max_diag < 45.0:
             continue
         if not named and max_diag < 90.0 and not has_infra:
@@ -935,3 +1151,55 @@ def discover_marinas_region(fac_doc, coast_doc, region="", min_score=3.4, enc_do
             r.pop("_max_diag", None)
             final.append(r)
     return final
+
+
+def run_benchmark(cache_dir, out_dir, ref_path, match_m=450.0, min_score=3.4):
+    regions = json.loads(REGIONS_PATH.read_bytes())
+    cache = pathlib.Path(cache_dir)
+    out = pathlib.Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+
+    all_records = []
+    all_refs = []
+    print(f"{'Region':22s} | {'Ref':>4s} {'Gen':>4s} {'Rat':>5s} | {'Recall':>7s} {'Prec':>6s} {'Med':>5s} {'Disp':>4s} {'Miss':>4s}")
+    print("-" * 82)
+    for reg, bbox in regions.items():
+        fp = cache / f"{reg}_facilities.json"
+        cp = cache / f"{reg}_coast.json"
+        if not fp.exists():
+            print(f"{reg:22s} | [missing cache]")
+            continue
+        fac_doc = json.loads(fp.read_bytes())
+        coast_doc = json.loads(cp.read_bytes()) if cp.exists() else {}
+        ep = cache / f"{reg}_enc.json"
+        enc_doc = json.loads(ep.read_bytes()) if ep.exists() else None
+        pp = cache / f"{reg}_places.json"
+        places_doc = json.loads(pp.read_bytes()) if pp.exists() else None
+        op = cache / f"{reg}_overture.json"
+        overture_doc = json.loads(op.read_bytes()) if op.exists() else None
+        recs = discover_marinas_region(
+            fac_doc, coast_doc, region=reg, min_score=min_score,
+            enc_doc=enc_doc, places_doc=places_doc, overture_doc=overture_doc,
+        )
+        fc = to_feature_collection(recs, "marina")
+        (out / f"{reg}_marinas.geojson").write_text(json.dumps(fc, indent=1))
+        refs = load_ref(ref_path, "marina", bbox=bbox)
+        ev = evaluate_set(fc["features"], refs, match_m=match_m)
+        print(
+            f"{reg:22s} | {ev['ref']:4d} {ev['gen']:4d} {ev['ratio']:4.2f}x "
+            f"| {ev['recall']*100:6.1f}% {ev['precision']*100:5.1f}% {ev['median_m']:4.0f}m "
+            f"{len(ev['displaced']):4d} {len(ev['misses']):4d}"
+        )
+        all_records.extend(recs)
+        all_refs.extend(refs)
+
+    all_fc = to_feature_collection(all_records, "marina")
+    (out / "all_marinas.geojson").write_text(json.dumps(all_fc, indent=1))
+    tot = evaluate_set(all_fc["features"], all_refs, match_m=match_m)
+    print("-" * 82)
+    print(
+        f"{'TOTAL 10 REGIONS':22s} | {tot['ref']:4d} {tot['gen']:4d} {tot['ratio']:4.2f}x "
+        f"| {tot['recall']*100:6.1f}% {tot['precision']*100:5.1f}% {tot['median_m']:4.0f}m "
+        f"{len(tot['displaced']):4d} {len(tot['misses']):4d}"
+    )
+    return tot

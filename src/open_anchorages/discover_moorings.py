@@ -45,6 +45,7 @@ MOORING_FIELD_NAME_RE = re.compile(
     r"visitor\s+moorings?|guest\s+moorings?|swing\s+moorings?|eco[\s-]*moorings?|"
     r"bojenfeld|bojen|campo\s+de\s+boyas|camp\s+de\s+boies|boyas\b|"
     r"champ\s+de\s+bou[eé]es|champ\s+de\s+mouillage|zone\s+de\s+mouillage|zmel|"
+    r"mouillage\s+(?:de\s+|du\s+|des\s+|d')|"
     r"boeienveld|campo\s+boe|boe\s+di\s+ormeggio|pluta[cč]e)\b",
     re.I,
 )
@@ -201,8 +202,16 @@ def score_mooring_element(el, coast_dist_m, nav_dist_m):
         return None
     if tags.get("seamark:type") in ("notice", "buoy_lateral", "buoy_cardinal", "buoy_safe_water", "buoy_isolated_danger", "beacon_lateral", "beacon_cardinal", "beacon_special_purpose", "rescue_station", "harbour"):
         return None
-    if tags.get("leisure") in ("marina", "slipway", "park", "nature_reserve", "swimming_area", "beach_resort"):
+    if tags.get("leisure") in ("slipway", "park", "nature_reserve", "swimming_area", "beach_resort"):
         return None
+    if tags.get("leisure") == "marina":
+        # Only admit French/global official buoy fields tagged `leisure=marina` with an explicit
+        # mooring-field name (e.g. "Mouillage de Lanvéoc", "Zone de mouillage ...", "Bojenfeld ...").
+        raw_nm = clean_facility_name(pick_best_name(tags))
+        if not (raw_nm and MOORING_FIELD_NAME_RE.search(raw_nm)):
+            return None
+        if re.search(r"\b(marina|harbou?r|port\s+de\s+plaisance|yacht\s+club)\b", raw_nm, re.I):
+            return None
     if tags.get("man_made") in ("pier", "breakwater", "groyne", "quay", "jetty", "crane"):
         return None
     if tags.get("amenity") in ("ferry_terminal", "restaurant", "cafe", "bar", "pub", "parking", "boat_rental", "car_rental", "fuel"):
@@ -279,12 +288,12 @@ def score_mooring_element(el, coast_dist_m, nav_dist_m):
             signals.append("osm_amenity_mooring")
             anchor_priority = max(anchor_priority, 4)
 
-    # 5. Explicitly named mooring field on maritime/water feature
+    # 5. Explicitly named mooring field on maritime/water feature (including French ZMEL/Mouillage tagged leisure=marina)
     if not signals and name and MOORING_FIELD_NAME_RE.search(name):
-        if st in ("mooring", "anchorage", "small_craft_facility") or tags.get("natural") in ("bay", "water", "strait"):
-            score = max(score, 3.9)
+        if st in ("mooring", "anchorage", "small_craft_facility") or leisure == "marina" or tags.get("natural") in ("bay", "water", "strait"):
+            score = max(score, 4.1 if leisure == "marina" else 3.9)
             signals.append("osm_named_mooring_field")
-            anchor_priority = max(anchor_priority, 3)
+            anchor_priority = max(anchor_priority, 4 if leisure == "marina" else 3)
 
     if not signals:
         return None
@@ -338,6 +347,9 @@ def _extract_exclusion_boxes(fac_doc):
         if tg.get("landuse") == "industrial" or tg.get("seamark:harbour:category") in ("cargo", "industrial", "commercial", "tanker", "ferry"):
             ind_boxes.append(box)
         elif tg.get("leisure") == "marina":
+            nm = clean_facility_name(pick_best_name(tg))
+            if nm and MOORING_FIELD_NAME_RE.search(nm):
+                continue
             # Only treat as a real marina basin if it contains/abuts at least one pier or explicit marina harbour tag
             w, s, e, n = box
             has_pier = any(w - 0.0008 <= plo <= e + 0.0008 and s - 0.0008 <= pla <= n + 0.0008 for pla, plo in piers)
@@ -516,3 +528,74 @@ def discover_moorings_region(
             }
         )
     return out
+
+
+def run_benchmark(cache_dir, out_dir, ref_path, match_m=500.0, min_score=3.8):
+    regions = json.loads(REGIONS_PATH.read_bytes())
+    cache = pathlib.Path(cache_dir)
+    out = pathlib.Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+
+    all_records = []
+    all_refs = []
+    print(f"{'Region':22s} | {'Ref':>4s} {'Gen':>4s} {'Rat':>5s} | {'Recall':>7s} {'Prec':>6s} {'Med':>5s} {'Disp':>4s} {'Miss':>4s}")
+    print("-" * 82)
+    for reg, bbox in regions.items():
+        mp = cache / f"{reg}_moorings_osm.json"
+        cp = cache / f"{reg}_coast.json"
+        if not mp.exists():
+            print(f"{reg:22s} | [missing cache]")
+            continue
+        moor_doc = json.loads(mp.read_bytes())
+        coast_doc = json.loads(cp.read_bytes()) if cp.exists() else {}
+        fp = cache / f"{reg}_facilities.json"
+        fac_doc = json.loads(fp.read_bytes()) if fp.exists() else None
+        pp = cache / f"{reg}_places.json"
+        places_doc = json.loads(pp.read_bytes()) if pp.exists() else None
+        ep = cache / f"{reg}_enc_moorings.json"
+        enc_doc = json.loads(ep.read_bytes()) if ep.exists() else None
+        op = cache / f"{reg}_overture.json"
+        ov_doc = json.loads(op.read_bytes()) if op.exists() else None
+
+        recs = discover_moorings_region(
+            moor_doc,
+            coast_doc,
+            fac_doc=fac_doc,
+            places_doc=places_doc,
+            enc_moor_doc=enc_doc,
+            overture_doc=ov_doc,
+            region=reg,
+            min_score=min_score,
+        )
+        fc = to_feature_collection(recs, "mooring", notice="Open-data mooring buoy field discovery.", disambiguate_direct=True)
+        for feat, rec in zip(
+            fc["features"],
+            sorted(recs, key=lambda x: (-x["score"], x["lat"], x["lon"])),
+        ):
+            feat["properties"]["buoy_count"] = rec.get("buoy_count", 0)
+        (out / f"{reg}_moorings.geojson").write_text(json.dumps(fc, indent=1))
+        refs = load_ref(ref_path, "mooring", bbox=bbox)
+        ev = evaluate_set(fc["features"], refs, match_m=match_m)
+        print(
+            f"{reg:22s} | {ev['ref']:4d} {ev['gen']:4d} {ev['ratio']:4.2f}x "
+            f"| {ev['recall']*100:6.1f}% {ev['precision']*100:5.1f}% {ev['median_m']:4.0f}m "
+            f"{len(ev['displaced']):4d} {len(ev['misses']):4d}"
+        )
+        all_records.extend(recs)
+        all_refs.extend(refs)
+
+    all_fc = to_feature_collection(all_records, "mooring", notice="Open-data mooring buoy field discovery.", disambiguate_direct=True)
+    for feat, rec in zip(
+        all_fc["features"],
+        sorted(all_records, key=lambda x: (-x["score"], x["lat"], x["lon"])),
+    ):
+        feat["properties"]["buoy_count"] = rec.get("buoy_count", 0)
+    (out / "all_moorings.geojson").write_text(json.dumps(all_fc, indent=1))
+    tot = evaluate_set(all_fc["features"], all_refs, match_m=match_m)
+    print("-" * 82)
+    print(
+        f"{'TOTAL 10 REGIONS':22s} | {tot['ref']:4d} {tot['gen']:4d} {tot['ratio']:4.2f}x "
+        f"| {tot['recall']*100:6.1f}% {tot['precision']*100:5.1f}% {tot['median_m']:4.0f}m "
+        f"{len(tot['displaced']):4d} {len(tot['misses']):4d}"
+    )
+    return tot
