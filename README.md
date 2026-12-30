@@ -6,16 +6,16 @@ Open Anchorages is a deterministic, globally uniform, reproducible open-data sui
 
 > **Important Notice:** All outputs are informational and research datasets only. **DO NOT USE FOR NAVIGATION.** Always consult official up-to-date nautical charts, Notices to Mariners, and local piloting conditions.
 
-## Release 1.1.0 Global Dataset Summary
+## Release 1.2.0 Global Dataset Summary
 
-Built uniformly across all **1,964 canonical coastal tiles** worldwide (`-60°` to `+80°` latitude), Release `1.1.0` comprises **202,355** global coastal maritime places across four independent open-data pipelines:
+Built uniformly across all **1,964 canonical coastal tiles** worldwide (`-60°` to `+80°` latitude), Release `1.2.0` comprises **168,754** verified global coastal maritime places across four independent open-data pipelines with Stage-2 plausibility verification and self-retiring cross-release carryover patches:
 
 | Dataset | Release Asset | Count | Methodology & Sources | License |
 |---|---|---:|---|---|
-| **Coastal Anchorages** | `global-anchorages-v5-odbl.geojson.zst` | **174,873** | Multi-season Sentinel-2 L2A + World Bank/EMODnet AIS + EMODnet 115 m EU / GEBCO 2024 bathymetry + GLO-30 + fresh OSM planet (incl. estuaries/lagoons/reefs) + NOAA/NGA/Kartverket + GeoNames; remote C/E speculation filter & AIS/chart-backed separate named-bay preservation | ODbL 1.0 |
-| **Harbours & Marinas** | `global-marinas-odbl.geojson` | **19,958** | OSM marinas, harbours, breakwater + entrance-light town-harbour detector, piers, compact pier clusters, chained-basin splitting, Overture maritime places, and NOAA S-57 ENCs (`HRBFAC`/`SMCFAC`/`PONTON`) | ODbL 1.0 |
-| **Dry Docks & Boatyards** | `global-boatyards-odbl.geojson` | **5,728** | OSM boatyards, dry docks, travel-lifts, haul-out cranes, NOAA ENCs (`DRYDOC`/`GRIDRN`/`CRANES`), and waterfront-corroborated Overture Maps Places (with edge coast distance) | ODbL 1.0 + CDLA-Permissive-2.0 |
-| **Mooring Buoy Fields** | `global-moorings-odbl.geojson` | **1,796** | OpenSeaMap/OSM recreational mooring buoys & small-craft mooring areas, NOAA ENCs (`MORFAC` `CATMOR=7`, `ACHARE` `CATACH=8`), and Overture mooring fields; diameter-bounded clustering | ODbL 1.0 + CDLA-Permissive-2.0 |
+| **Coastal Anchorages** | `global-anchorages-v1.2.0-odbl.geojson.zst` | **139,070** | Multi-season Sentinel-2 L2A + World Bank/EMODnet/NOAA MarineCadastre AIS + multi-tier high-res bathymetry (NOAA CUDEM 37 m US / EMODnet 2024 115 m EU / GEBCO 2024) + GLO-30 + fresh OSM planet + official registries; Pareto noise pruning (`−35,803` vs `v1.1.0`), Stage-2 verification, and `1,138` self-retiring `v1.0.0`/`v1.1.0` carryover bays with full `source_release` provenance | ODbL 1.0 |
+| **Harbours & Marinas** | `global-marinas-odbl.geojson` | **21,146** | OSM marinas, harbours, breakwater + entrance-light town-harbour detector, waterfront piers, strict inland (`≤ 550 m`) & lone-node infrastructure guards, Stage-2 verification, Overture maritime places, and NOAA S-57 ENCs (`HRBFAC`/`SMCFAC`/`PONTON`) | ODbL 1.0 |
+| **Dry Docks & Boatyards** | `global-boatyards-odbl.geojson` | **6,475** | OSM boatyards, dry docks, travel-lifts, haul-out cranes, NOAA ENCs (`DRYDOC`/`GRIDRN`/`CRANES`), waterfront-corroborated Overture Maps Places, and official open registries (Balearics PortsIB Zona Varada) | ODbL 1.0 + CDLA-Permissive-2.0 |
+| **Mooring Buoy Fields** | `global-moorings-odbl.geojson` | **2,063** | OpenSeaMap/OSM recreational mooring buoys & small-craft mooring areas, NOAA ENCs (`MORFAC` `CATMOR=7`, `ACHARE` `CATACH=8`), Overture mooring fields, and official public visitor mooring registries (QLD QPWS, NSW Maritime, Balearics Posidonia, NL Marrekrite) | ODbL 1.0 + CDLA-Permissive-2.0 |
 
 All four datasets include verified `SHA256SUMS.txt` checksums and zero personal or vessel-identifying data (no MMSI, IMO, or callsigns).
 
@@ -46,7 +46,9 @@ Every place is derived strictly from openly licensed public datasets (full licen
 | **Vessel Traffic (AIS)** | [EMODnet Human Activities](https://emodnet.ec.europa.eu/en/human-activities) — Multi-year Sailing, Pleasure & Route Density (`1 km` AIS) | European seas | CC BY 4.0 |
 | **Earth Observation** | [Copernicus Sentinel-2 L2A](https://earth-search.aws.element84.com/v1) (`10 m` B08/B04 + `20 m` SCL, multi-season) | Global | Copernicus Open Data |
 | **Elevation / Land Guard** | [Copernicus DEM GLO-30](https://dataspace.copernicus.eu/) (`30 m` surface elevation) | Global | Copernicus Open Data |
-| **Bathymetry** | [EMODnet Bathymetry DTM](https://emodnet.ec.europa.eu/en/bathymetry) (`~115 m` European seas) & [GEBCO 2024 Grid](https://www.gebco.net/data_and_products/gridded_bathymetry_data/) (`15"` global) | Europe / Global | CC BY 4.0 / Public Domain |
+| **Vessel Traffic (AIS)** | [NOAA MarineCadastre AIS](https://marinecadastre.gov/ais/) — Recreational anchored vessel bouts (hashed vessel keys, zero raw MMSI) | United States | Public Domain |
+| **Bathymetry** | [NOAA CUDEM](https://coast.noaa.gov/htdata/raster2/elevation/NCEI_ninth_Topobathy_2014_8483/) (`~37 m` US lidar), [EMODnet Bathymetry DTM 2024](https://emodnet.ec.europa.eu/en/bathymetry) (`~115 m` Europe) & [GEBCO 2024 Grid](https://www.gebco.net/data_and_products/gridded_bathymetry_data/) (`15"` global) | US / Europe / Global | Public Domain / CC BY 4.0 |
+| **Official Mooring & Boatyard Registries** | QLD QPWS Public Moorings, NSW Maritime Moorings, Balearics Posidonia Moorings & PortsIB Zona Varada, NL Friesland Marrekrite | AU / ES / NL | CC BY 4.0 / Open Gov |
 | **Coastline & Maritime Map** | [OpenStreetMap](https://www.openstreetmap.org/) (`planet-latest.osm.pbf`, `land-polygons-split-4326`) | Global | ODbL 1.0 |
 | **Maritime Places** | [Overture Maps Foundation Places](https://overturemaps.org/) (`2026-12-16.0` GeoParquet) | Global | CDLA-Permissive-2.0 |
 | **Wind Climatology** | [NOAA PSL NCEP Reanalysis](https://psl.noaa.gov/data/gridded/data.ncep.reanalysis.derived.html) (`1991–2020` monthly 10 m wind) | Global | Public Domain |

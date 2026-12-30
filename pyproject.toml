@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "open-anchorages"
-version = "1.0.0"
+version = "1.2.0"
 description = "Global deterministic maritime anchorage, harbour, boatyard, and mooring buoy field discovery from open data."
 readme = "README.md"
 license = {text = "MIT"}

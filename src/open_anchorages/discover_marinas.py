@@ -97,6 +97,28 @@ NON_MARINA_ALWAYS_RE = re.compile(
     r"mobile\s+home|mhp\b|veld\s*\d+)\b|^priv[eé]$|^private$|^\d{4,6}\s+marina$",
     re.I,
 )
+# Street-only address suffixes (reject "Marina Drive" / "Harbour Road" without rejecting "Riverside Drive Marina")
+_STREET_SUFFIX_RE = re.compile(
+    r"\b(street|road|lane|drive|avenue|boulevard|carrer|calle|via|straat|weg)\s*$",
+    re.I,
+)
+_STRICT_OVERTURE_POI_RE = re.compile(
+    r"\b(cafe|caf[eé]|restaurant|bar|grill|pizza|pub|bistro|lounge|apartments?|condo|"
+    r"terraces?|security|office|parking|car\s*park|bus\s*stop|station|supermarket|grocery|"
+    r"pharmacy|real\s*estate|realtor|homeowners?\s+assoc|hoa\b|civic\s+assoc|community\s+pier|"
+    r"state\s+park|boat\s+ramp|launch\s+ramp|boat\s+rental|yacht\s+charters?|charters?|"
+    r"youth|sails\b|eko\b|ina\b|shell\b|bp\b|mobile\s+home|mhp\b|camping|campground|"
+    r"scouting|zeeverkenners|sea\s*scouts?|waterscout|veld\s*\d+)\b|^priv[eé]$|^private$",
+    re.I,
+)
+# Minimum maritime lexical evidence required for an isolated 0-m OSM node that lacks
+# any physical infrastructure (no piers, no breakwater, no polygon, no metadata, no Overture/ENC).
+_MARITIME_NODE_NAME_RE = re.compile(
+    r"\b(marina|yacht|port|porto|puerto|hafen|harbou?r|haven|hamn|havn|satama|luka|liman|limin|"
+    r"club|klub|clube|n[aá]utic|segel|segl|sailing|boating|boat|b[aå]t|boot|wharf|quay|pier|dock|"
+    r"jetty|muelle|cais|darsena|calata|pontoon|ponton|slip|mooring|berth|basin|anchorage|creek|bay|cove)\b",
+    re.I,
+)
 
 
 PLEASURE_PIER_RE = re.compile(r"\b(pleasure|promenade|parade|palace|pavilion|beach\s+pier|fishing\s+pier)\b", re.I)
@@ -123,8 +145,8 @@ def build_commercial_filter(elements):
         op_nm = f"{tg.get('operator', '')} {tg.get('name', '')}"
         ind_val = (tg.get("industrial") or "").strip().lower()
         if (
-            tg.get("harbour") in ("commercial", "ferry", "military", "industrial")
-            or tg.get("seamark:harbour:category") in ("cargo", "container", "roro", "tanker", "ferry", "military", "passenger")
+            tg.get("harbour") in ("commercial", "military", "industrial")
+            or tg.get("seamark:harbour:category") in ("cargo", "container", "roro", "tanker", "military")
             or tg.get("seamark:mooring:category") in ("dolphin", "bollard")
             or tg.get("landuse") == "military"
             or ind_val in _HEAVY_IND
@@ -133,14 +155,20 @@ def build_commercial_filter(elements):
             or COMMERCIAL_ONLY_RE.search(op_nm)
         ):
             heavy_pts.append((lat, lon, diag_m))
-        if tg.get("amenity") == "ferry_terminal":
+        if (
+            tg.get("amenity") == "ferry_terminal"
+            or tg.get("harbour") == "ferry"
+            or tg.get("seamark:harbour:category") in ("ferry", "passenger")
+        ):
             ferry_pts.append((lat, lon))
 
     def is_commercial(lat, lon, allow_ferry=False):
         for clat, clon, cdiag in heavy_pts:
             if hav_m(lat, lon, clat, clon) <= max(280.0, min(600.0, cdiag * 0.55)):
                 return True
-        if not allow_ferry and sum(1 for flat, flon in ferry_pts if hav_m(lat, lon, flat, flon) <= 350.0) >= 2:
+        # Only suppress major multi-berth commercial ferry ports (>= 3 terminals within 350 m),
+        # so small island town harbours with 1-2 local ferry slips alongside visitor pontoons survive.
+        if not allow_ferry and sum(1 for flat, flon in ferry_pts if hav_m(lat, lon, flat, flon) <= 350.0) >= 3:
             return True
         return False
 
@@ -366,13 +394,15 @@ def score_marina_element(el, coast_dist_m, nav_dist_m):
 
     # Hard negative filters (global physical & semantic guards).
     # Charted `seamark:type=harbour` marinas on wide tidal rivers/estuaries (e.g. Hudson/Tappan Zee
-    # where the river centerline sits >1.5 km from the bank) allow up to 3.5 km from centerline.
-    is_charted_marina = seamark == "harbour" and sm_cat in ("marina", "yacht_harbour")
-    if coast_dist_m > (3500.0 if is_charted_marina else 550.0):
+    # Strict coastal/waterway proximity: OSM elements must sit within 550 m of mapped coastal or
+    # navigable inland water (official hydrographic ENC marinas are extracted separately without
+    # this OSM cap). Prevents inland mis-tagged OSM polygons/nodes (e.g. desert/city marinas)
+    # from bypassing water proximity via `seamark:type=harbour`.
+    if coast_dist_m > 550.0:
         return None
     # Reject narrow inland urban canal marinas > 900 m from sea/estuary/fairway/major lake/river
     # (allow up to 1,300 m for explicit coastal/lagoon marinas sitting right on water <= 350 m from shore)
-    nav_cap = 3500.0 if is_charted_marina else (1300.0 if (is_explicit_marina and coast_dist_m <= 350.0) else 900.0)
+    nav_cap = 1300.0 if (is_explicit_marina and coast_dist_m <= 350.0) else 900.0
     if nav_dist_m > nav_cap:
         return None
 
@@ -707,7 +737,7 @@ def extract_breakwater_harbours(elements, piers, coast, is_commercial=None):
         has_floating_basin = len(float_piers) >= 2
         if not (has_light_basin or has_concrete_basin or has_floating_basin):
             continue
-        if is_commercial(bw["lat"], bw["lon"], allow_ferry=has_floating_basin):
+        if is_commercial(bw["lat"], bw["lon"], allow_ferry=(has_floating_basin or has_light_basin or len(near_piers_all) >= 2)):
             continue
 
         # Place representative pin INSIDE the sheltered harbour basin (weight inner piers 2x
@@ -851,20 +881,61 @@ def extract_overture_marinas(overture_doc, coast, piers, elements, enc_marinas=N
         if not is_usable_facility_name(nm):
             continue
         is_marina_cat = bcat == "marina" or cat == "marina"
+        # Rule M1: Overture secondary-category marina-named waterfront rescue (e.g. marinas
+        # misclassified as storage_facility, boat_service, boat_rental_and_training, or club).
         is_named_marina_alt = (
             not is_marina_cat
-            and conf >= 0.85
+            and conf >= 0.65
             and bool(MARINA_NAME_RE.search(nm))
-            and (bcat in ("vehicle_service", "geographic_entities", "storage_facility", "sport_or_recreation_club") or cat in ("boat_service", "sailing_club", "yacht_club", "geographic_entities", "storage_facility"))
+            and (
+                bcat
+                in (
+                    "vehicle_service",
+                    "geographic_entities",
+                    "storage_facility",
+                    "sport_or_recreation_club",
+                    "recreational_equipment_rental",
+                    "marine_service",
+                    "water_sports",
+                    "boating",
+                )
+                or cat
+                in (
+                    "boat_service",
+                    "sailing_club",
+                    "yacht_club",
+                    "geographic_entities",
+                    "storage_facility",
+                    "boat_storage_facility",
+                    "boat_rental_and_training",
+                    "boat_club",
+                    "harbor",
+                    "harbour",
+                )
+            )
         )
         if not (is_marina_cat or is_named_marina_alt):
             continue
+        # Rule FM2: Allow explicit "Resort & Marina" / "Hotel & Marina" and "Riverside Drive Marina"
+        # while still rejecting street-address suffixes ("Marina Drive") and pure resorts/charters.
+        bad_ov_excl = bool(OVERTURE_MARINA_EXCL_RE.search(nm)) and not (
+            bool(re.search(r"\b(resort|hotel)\b", nm, re.I))
+            and bool(re.search(r"\bmarina\b", nm, re.I))
+            and not bool(
+                re.search(
+                    r"\b(charter|rental|hire|broker|dealer|sales|shop|store|tour|cruises?|office|park\b)\b",
+                    nm,
+                    re.I,
+                )
+            )
+        )
+        bad_poi = bool(_STRICT_OVERTURE_POI_RE.search(nm)) or bool(_STREET_SUFFIX_RE.search(nm))
         if (
-            OVERTURE_MARINA_EXCL_RE.search(nm)
+            bad_ov_excl
             or NON_MARINA_ALWAYS_RE.search(nm)
             or COMMERCIAL_ONLY_RE.search(nm)
-            or NON_MARINA_POI_RE.search(nm)
-            or YARD_ONLY_RE.search(nm)
+            or bad_poi
+            or (YARD_ONLY_RE.search(nm) and not MARINA_NAME_RE.search(nm))
             or PADDLE_ONLY_RE.search(nm)
             or MOORING_FIELD_ONLY_NAME_RE.search(nm)
         ):
@@ -877,10 +948,47 @@ def extract_overture_marinas(overture_doc, coast, piers, elements, enc_marinas=N
         n_float = sum(1 for p in near_piers if p["floating"])
         has_bw = any(hav_m(lat, lon, bla, blo) <= 260.0 for bla, blo in bw_pts)
         has_enc = any(hav_m(lat, lon, ela, elo) <= 300.0 for ela, elo in enc_pts)
-        if is_named_marina_alt:
-            if not (len(near_piers) >= 2 or n_float >= 1 or has_bw or has_enc):
-                continue
-        elif not (len(near_piers) >= 2 or n_float >= 1 or has_bw or has_enc):
+        # Rule M1 + FM1: waterfront-direct high-confidence marina-named POIs (<= 65 m from navigable
+        # water) may lack mapped OSM finger piers (e.g. Gasparilla Marina, Jug Creek Marina).
+        direct_waterfront_alt = (
+            is_named_marina_alt
+            and cd <= 65.0
+            and nd <= 100.0
+            and (
+                (conf >= 0.75 and len(near_piers) >= 1)
+                or (
+                    conf >= 0.90
+                    and bool(
+                        re.search(
+                            r"\b(marina|jachthaven|yachthaven|port\s+de\s+plaisance|porto\s+turistico|puerto\s+deportivo)\b",
+                            nm,
+                            re.I,
+                        )
+                    )
+                )
+            )
+        )
+        direct_waterfront_prim = (
+            is_marina_cat
+            and cd <= 65.0
+            and nd <= 100.0
+            and conf >= 0.88
+            and bool(
+                re.search(
+                    r"\b(marina|jachthaven|yachthaven|port\s+de\s+plaisance|porto\s+turistico|puerto\s+deportivo|yacht\s*club)\b",
+                    nm,
+                    re.I,
+                )
+            )
+        )
+        if not (
+            len(near_piers) >= 2
+            or n_float >= 1
+            or has_bw
+            or has_enc
+            or direct_waterfront_alt
+            or direct_waterfront_prim
+        ):
             continue
         # Require >= 0.65 confidence unless corroborated by >= 3 floating pontoons or ENC
         if conf < 0.65 and not (n_float >= 3 or has_enc):
@@ -981,6 +1089,79 @@ def _split_chained_marina_clusters(clusters, min_seed_sep_m=185.0):
     return split_out
 
 
+def extract_mooring_wall_harbours(elements, coast, overture_doc=None, is_commercial=None, min_moorings=25):
+    """Rule FM3: Discover dense historic/town yacht harbours lined with >= 25 non-buoy quay/wall
+    `seamark:type=mooring` berths corroborated by a harbourmaster/SCF or Overture marina POI
+    (e.g. Dutch/Nordic old inner harbours without mapped finger piers)."""
+    moors = []
+    scfs = []
+    for el in elements:
+        tg = el.get("tags") or {}
+        p = element_pos(el)
+        if not p:
+            continue
+        if tg.get("seamark:type") == "mooring" and (tg.get("seamark:mooring:category") or "").lower() not in (
+            "buoy",
+            "dolphin",
+        ):
+            moors.append((p[0], p[1], f"{el.get('type', 'n')}/{el.get('id', 0)}"))
+        elif tg.get("seamark:type") == "small_craft_facility" or tg.get("amenity") in (
+            "harbourmaster",
+            "harbor_master",
+        ):
+            scfs.append((p[0], p[1]))
+    if len(moors) < min_moorings:
+        return []
+    ov_pts = [
+        (float(f["lat"]), float(f["lon"]))
+        for f in (overture_doc or {}).get("features", [])
+        if (f.get("basic_category") or "").lower() == "marina" or (f.get("category") or "").lower() == "marina"
+    ]
+    lat0 = sum(m[0] for m in moors) / len(moors)
+    cosl = math.cos(math.radians(lat0))
+    xy = np.array([[m[1] * 111320.0 * cosl, m[0] * 110540.0] for m in moors])
+    tree = cKDTree(xy)
+    used = set()
+    out = []
+    for i, nbrs in enumerate(tree.query_ball_tree(tree, 140.0)):
+        if i in used or len(nbrs) < min_moorings:
+            continue
+        for j in nbrs:
+            used.add(j)
+        clat = sum(moors[j][0] for j in nbrs) / len(nbrs)
+        clon = sum(moors[j][1] for j in nbrs) / len(nbrs)
+        has_scf = any(hav_m(clat, clon, sla, slo) <= 250.0 for sla, slo in scfs)
+        has_ov = any(hav_m(clat, clon, ola, olo) <= 250.0 for ola, olo in ov_pts)
+        if not (has_scf or has_ov):
+            continue
+        cd = coast.dist_m(clat, clon)
+        nd = coast.nav_dist_m(clat, clon)
+        if cd > 260.0 or nd > 450.0:
+            continue
+        if is_commercial is not None and is_commercial(clat, clon):
+            continue
+        out.append(
+            {
+                "lat": clat,
+                "lon": clon,
+                "diag_m": 120.0,
+                "bounds": (clon, clat, clon, clat),
+                "name": "",
+                "score": 3.75,
+                "signals": ["seamark_mooring_harbour"],
+                "anchor_priority": 3,
+                "coast_dist_m": cd,
+                "nav_dist_m": nd,
+                "is_explicit": True,
+                "is_pier_basin": False,
+                "is_town_harbour": True,
+                "osm_ref": moors[nbrs[0]][2],
+                "tags": {"mooring_wall_count": len(nbrs)},
+            }
+        )
+    return out
+
+
 def discover_marinas_region(fac_doc, coast_doc, region="", min_score=3.4, enc_doc=None, places_doc=None, overture_doc=None):
     coast = CoastProximity(coast_doc)
     namer = SpatialNamer(fac_doc, places_doc)
@@ -991,10 +1172,17 @@ def discover_marinas_region(fac_doc, coast_doc, region="", min_score=3.4, enc_do
     overture_marinas = extract_overture_marinas(
         overture_doc, coast, piers, elements, enc_marinas=enc_marinas, is_commercial=is_commercial
     )
+    bw_pts = []
+    for el in elements:
+        if (el.get("tags") or {}).get("man_made") == "breakwater":
+            p_bw = element_pos(el)
+            if p_bw:
+                bw_pts.append((p_bw[0], p_bw[1]))
 
     items = (
         list(pier_basins)
         + extract_breakwater_harbours(elements, piers, coast, is_commercial=is_commercial)
+        + extract_mooring_wall_harbours(elements, coast, overture_doc=overture_doc, is_commercial=is_commercial)
         + enc_marinas
         + overture_marinas
     )
@@ -1006,19 +1194,28 @@ def discover_marinas_region(fac_doc, coast_doc, region="", min_score=3.4, enc_do
         nd = coast.bbox_nav_dist_m(pos[3])
         cand = score_marina_element(el, cd, nd)
         if cand is not None:
-            # Corroborate waterfront clubs/named marinas with nearby pier geometry!
-            if pier_idx is not None and not cand["is_explicit"]:
+            # Corroborate waterfront clubs/named marinas AND lone explicit nodes with nearby pier/breakwater geometry!
+            if pier_idx is not None:
                 ptree, cos_lat = pier_idx
-                nbrs = ptree.query_ball_point([cand["lon"] * 111320.0 * cos_lat, cand["lat"] * 110540.0], 180.0)
-                if len(nbrs) >= 2:
+                if not cand["is_explicit"]:
+                    nbrs = ptree.query_ball_point([cand["lon"] * 111320.0 * cos_lat, cand["lat"] * 110540.0], 180.0)
+                    if len(nbrs) >= 2:
+                        cand["signals"].append("nearby_piers")
+                        cand["score"] += 0.9 if len(nbrs) >= 4 else 0.55
+                        # Snap inland clubhouse pin toward the water-side pier centroid!
+                        if cand["anchor_priority"] <= 2:
+                            plat = sum(piers[k]["lat"] for k in nbrs) / len(nbrs)
+                            plon = sum(piers[k]["lon"] for k in nbrs) / len(nbrs)
+                            cand["lat"], cand["lon"] = plat, plon
+                            cand["anchor_priority"] = 3
+                elif cand["diag_m"] < 45.0:
+                    # Record physical pier/breakwater presence on small/node explicit marinas without inflating score
+                    nbrs = ptree.query_ball_point([cand["lon"] * 111320.0 * cos_lat, cand["lat"] * 110540.0], 200.0)
+                    if len(nbrs) >= 1 or any(hav_m(cand["lat"], cand["lon"], bla, blo) <= 200.0 for bla, blo in bw_pts):
+                        cand["signals"].append("nearby_piers")
+            elif cand["is_explicit"] and cand["diag_m"] < 45.0:
+                if any(hav_m(cand["lat"], cand["lon"], bla, blo) <= 200.0 for bla, blo in bw_pts):
                     cand["signals"].append("nearby_piers")
-                    cand["score"] += 0.9 if len(nbrs) >= 4 else 0.55
-                    # Snap inland clubhouse pin toward the water-side pier centroid!
-                    if cand["anchor_priority"] <= 2:
-                        plat = sum(piers[k]["lat"] for k in nbrs) / len(nbrs)
-                        plon = sum(piers[k]["lon"] for k in nbrs) / len(nbrs)
-                        cand["lat"], cand["lon"] = plat, plon
-                        cand["anchor_priority"] = 3
             items.append(cand)
 
     clusters = _split_chained_marina_clusters(cluster_candidates(items, merge_m=155.0, same_name_m=360.0))
@@ -1035,15 +1232,27 @@ def discover_marinas_region(fac_doc, coast_doc, region="", min_score=3.4, enc_do
         has_pier_basin = any(it.get("is_pier_basin") for it in grp)
 
         # Count orthogonal evidence families (treating OSM leisure, Seamark harbour, Pier geometry,
-        # Harbourmaster/SCF, Sailing Club, and Marina Naming as distinct layers)
+        # Harbourmaster/SCF, Sailing Club, and Marina Naming as distinct layers).
+        # Do NOT double-count `leisure=marina` + `seamark:type=harbour` when both tags come from the
+        # exact same single OSM element (common OpenSeaMap bot co-tagging on bare nodes).
+        unique_refs = {it["osm_ref"] for it in grp}
+        single_element = len(unique_refs) == 1
         fams = 0
-        if "osm_leisure_marina" in all_sigs or "osm_harbour_marina" in all_sigs or "osm_wet_dock_marina" in all_sigs:
+        has_osm_marina = "osm_leisure_marina" in all_sigs or "osm_harbour_marina" in all_sigs or "osm_wet_dock_marina" in all_sigs
+        if has_osm_marina:
             fams += 1
         if "overture_marina" in all_sigs:
             fams += 1
-        if has_seamark_marina or "seamark_harbour_gen" in all_sigs:
+        if (has_seamark_marina or "seamark_harbour_gen" in all_sigs) and not (single_element and has_osm_marina):
             fams += 1
-        if all_sigs & {"pier_basin_dense", "pier_cluster", "nearby_piers", "named_marina_pier", "breakwater_harbour_basin"}:
+        if all_sigs & {
+            "pier_basin_dense",
+            "pier_cluster",
+            "nearby_piers",
+            "named_marina_pier",
+            "breakwater_harbour_basin",
+            "seamark_mooring_harbour",
+        }:
             fams += 1
         if "harbour_entrance_light" in all_sigs:
             fams += 1
@@ -1061,15 +1270,48 @@ def discover_marinas_region(fac_doc, coast_doc, region="", min_score=3.4, enc_do
         if total_score < min_score:
             continue
 
-        # Require real basin/pier/seamark corroboration for bare single-node `osm_leisure_marina`
-        # (eliminates empty Croatian anchorage coves mis-tagged as a lone leisure=marina node!)
+        # Require real basin/pier/metadata/Overture/ENC corroboration for bare single-node OSM elements:
+        # eliminates phantom lone OSM nodes (including bot-tagged `leisure=marina` + `seamark:type=harbour`
+        # nodes on empty mudflats/villages/coves with zero piers or maritime name).
         named = [x for x in grp if x["name"]]
         max_diag = max(x["diag_m"] for x in grp)
-        has_infra = bool(all_sigs & {"pier_basin_dense", "pier_cluster", "nearby_piers", "harbourmaster", "marina_metadata", "seamark_scf_berth", "marine_fuel", "amenity_boat_storage", "enc_hrbfac_marina", "enc_smcfac_marina", "enc_ponton_basin", "breakwater_harbour_basin", "harbour_entrance_light", "seamark_harbour_marina", "seamark_harbour_marina_no_facilities", "seamark_harbour_yacht_harbour", "osm_wet_dock_marina", "overture_marina"})
+        has_infra = bool(
+            all_sigs
+            & {
+                "pier_basin_dense",
+                "pier_cluster",
+                "nearby_piers",
+                "harbourmaster",
+                "marina_metadata",
+                "seamark_scf_berth",
+                "marine_fuel",
+                "amenity_boat_storage",
+                "amenity_boat_rental",
+                "enc_hrbfac_marina",
+                "enc_smcfac_marina",
+                "enc_ponton_basin",
+                "breakwater_harbour_basin",
+                "harbour_entrance_light",
+                "seamark_mooring_harbour",
+                "osm_wet_dock_marina",
+                "overture_marina",
+                "polygon_basin",
+                "club_sailing",
+                "club_yacht",
+                "club_boating",
+                "club_marine",
+                "club_yes",
+                "named_marina_pier",
+            }
+        )
         if all_sigs <= {"osm_leisure_marina"} and max_diag < 45.0:
             continue
         if not named and max_diag < 90.0 and not has_infra:
             continue
+        is_lone_osm_node = single_element and str(next(iter(unique_refs))).startswith("node/") and max_diag < 45.0
+        if is_lone_osm_node and not has_infra:
+            if not any(_MARITIME_NODE_NAME_RE.search(x["name"]) for x in named):
+                continue
 
         # Pick best water-side representative pin (seamark harbour > marina polygon / pier basin > piers > club)
         rep = sorted(

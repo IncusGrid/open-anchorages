@@ -31,15 +31,6 @@ from scipy.spatial import cKDTree
 from open_anchorages.coast import STEP
 
 R_EARTH = 6371008.8
-_COMPASS_8 = ("N", "NE", "E", "SE", "S", "SW", "W", "NW")
-_COMPASS_16 = (
-    "N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE",
-    "S", "SSW", "SW", "WSW", "W", "WNW", "NW", "NNW",
-)
-_ALREADY_COMPASS_RE = re.compile(
-    r"(\s*\((N|NE|E|SE|S|SW|W|NW|NNE|ENE|ESE|SSE|SSW|WSW|WNW|NNW|North|South|East|West)\)|\s+(North|South|East|West))$",
-    re.I,
-)
 _DLON_DIVISORS = (2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0, 9.0, 10.0, 12.0, 15.0)
 _DIAG = float(STEP * np.sqrt(2.0))
 _CARD = float(STEP)
@@ -101,8 +92,10 @@ def pad_box(core, halo_km=8.0):
     ]
 
 
-def filter_coastal_tiles_from_geoms(tiles, geoms, halo_km=5.0):
-    """Keep only tiles intersecting an actual coastline (skipping pure open ocean & deep inland).
+def filter_coastal_tiles_from_geoms(tiles, geoms, halo_km=5.0, inland_water_geoms=None):
+    """Keep tiles intersecting an actual coastline (and optionally major navigable inland
+    waterbodies like Great Lakes, IJsselmeer, Alpine lakes, ICW), skipping pure open ocean
+    and dry deep-inland tiles.
 
     Uses clipped land-area fraction rather than single-polygon ``covers`` because
     OSM ``land-polygons-split-4326`` splits continents into 1x1 deg squares, so a
@@ -111,10 +104,12 @@ def filter_coastal_tiles_from_geoms(tiles, geoms, halo_km=5.0):
     """
     geoms_arr = np.asarray(geoms, dtype=object)
     tree = shapely.STRtree(geoms_arr)
+    inland_tree = shapely.STRtree(np.asarray(inland_water_geoms, dtype=object)) if inland_water_geoms else None
 
     coastal = []
     for t in tiles:
         pb = pad_box(t["core"], halo_km=halo_km)
+        # Handle antimeridian wrap if padded box crosses +-180
         boxes = []
         if pb[0] < -180.0:
             boxes.append((-180.0, pb[1], pb[2], pb[3]))
@@ -129,11 +124,14 @@ def filter_coastal_tiles_from_geoms(tiles, geoms, halo_km=5.0):
         for w, s, e, n in boxes:
             bpoly = shapely.box(w, s, e, n)
             cand_idx = tree.query(bpoly, predicate="intersects")
-            if not len(cand_idx):
-                continue
-            clipped = shapely.clip_by_rect(geoms_arr[cand_idx], w, s, e, n)
-            land_area = float(np.sum(shapely.area(clipped)))
-            if land_area < bpoly.area * 0.9995:
+            if len(cand_idx):
+                clipped = shapely.clip_by_rect(geoms_arr[cand_idx], w, s, e, n)
+                land_area = float(np.sum(shapely.area(clipped)))
+                # Keep narrow fjord heads and small coastal corners (down to 0.005% water, ~2 km² per 2° tile)
+                if land_area < bpoly.area * 0.99995:
+                    has_coast = True
+                    break
+            if inland_tree is not None and len(inland_tree.query(bpoly, predicate="intersects")):
                 has_coast = True
                 break
         if has_coast:
@@ -172,17 +170,47 @@ def split_box_subtiles(box, nx=2, ny=2, halo_km=4.5):
 
 
 def _feature_rank_and_merge(feat):
-    """Extract deterministic (priority, merge_m) from geometry provenance."""
+    """Extract deterministic (priority, merge_m, families) from Stage-300 provenance."""
     prio = float(feat["properties"].get("shelter_score", 0.0))
     mm = 950.0
+    fams = ()
     for pr in feat["properties"].get("provenance", []):
         if isinstance(pr, dict) and pr.get("source") == "geometry":
             if "priority" in pr:
                 prio = float(pr["priority"])
             if "merge_m" in pr:
                 mm = float(pr["merge_m"])
+            if "families" in pr:
+                fams = tuple(pr["families"])
             break
-    return prio, mm
+    return prio, mm, fams
+
+
+def _distinct_named_bay_seam_limit(feat_cand, feat_kept, base_limit_m, cand_fams):
+    """Preserve Pass-1 Rule 2 (V5) and Pareto R2_tight (`local_strong_cluster`) across tile seams."""
+    pr_c = feat_cand.get("properties") or {}
+    pr_k = feat_kept.get("properties") or {}
+    k_c = _norm_label_key(pr_c.get("name") or "") if pr_c.get("name_source") != "geometry" else ""
+    k_k = _norm_label_key(pr_k.get("name") or "") if pr_k.get("name_source") != "geometry" else ""
+    distinct_named = bool(k_c and k_k and k_c != k_k)
+
+    # Check Stage-300 geometry provenance metadata for strong local boat cluster (`R2_tight`)
+    local_strong = False
+    ev_score = 0.0
+    strong_c_cluster = False
+    for pv in pr_c.get("provenance") or ():
+        if isinstance(pv, dict) and pv.get("source") == "geometry":
+            local_strong = bool(pv.get("local_strong_cluster"))
+            ev_score = float(pv.get("ev_score") or 0.0)
+            strong_c_cluster = bool(set(pv.get("signals") or ()) & {"s2_group3_calm5", "s2_recurrent_4"})
+            break
+
+    limit = base_limit_m
+    if distinct_named and (({"A", "B"} & set(cand_fams)) or strong_c_cluster):
+        limit = max(520.0, 0.6 * base_limit_m)
+    if local_strong and ev_score >= 5.5 and (not k_c or k_c != k_k):
+        limit = min(limit, 600.0)
+    return limit
 
 
 def _water_geodesic_within(lon1, lat1, lon2, lat2, max_m, land_geoms, land_tree):
@@ -190,7 +218,7 @@ def _water_geodesic_within(lon1, lat1, lon2, lat2, max_m, land_geoms, land_tree)
 
     Fast path: if great-circle distance > max_m -> False; if straight segment in water -> True.
     Curving-cove path: rasterize local 75 m water mask around midpoint and run 8-connected
-    non-corner-cutting Dijkstra.
+    non-corner-cutting Dijkstra (identical to unified.water_geodesic_suppress).
     """
     d_gc = haversine_m(lon1, lat1, lon2, lat2)
     if d_gc > max_m:
@@ -198,8 +226,10 @@ def _water_geodesic_within(lon1, lat1, lon2, lat2, max_m, land_geoms, land_tree)
     seg = shapely.LineString([(lon1, lat1), (lon2, lat2)])
     if not len(land_tree.query(seg, predicate="intersects")):
         return True
-    # Local 75 m AEQD Dijkstra around midpoint
-    lon0, lat0 = 0.5 * (lon1 + lon2), 0.5 * (lat1 + lat2)
+    # Local 75 m AEQD Dijkstra around circular midpoint (handles antimeridian +/-180 deg cleanly!)
+    r1, r2 = math.radians(lon1), math.radians(lon2)
+    lon0 = math.degrees(math.atan2(math.sin(r1) + math.sin(r2), math.cos(r1) + math.cos(r2)))
+    lat0 = 0.5 * (lat1 + lat2)
     crs = f"+proj=aeqd +lat_0={lat0} +lon_0={lon0} +datum=WGS84 +units=m"
     fwd = Transformer.from_crs(4326, crs, always_xy=True).transform
     pad_m = max_m + 600.0
@@ -251,6 +281,14 @@ def _water_geodesic_within(lon1, lat1, lon2, lat2, max_m, land_geoms, land_tree)
     return False
 
 
+_COMPASS_8 = ("N", "NE", "E", "SE", "S", "SW", "W", "NW")
+_COMPASS_16 = ("N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE", "S", "SSW", "SW", "WSW", "W", "WNW", "NW", "NNW")
+_ALREADY_COMPASS_RE = re.compile(
+    r"(\s*\((N|NE|E|SE|S|SW|W|NW|NNE|ENE|ESE|SSE|SSW|WSW|WNW|NNW|North|South|East|West)\)|\s+(North|South|East|West))$",
+    re.I,
+)
+
+
 def _norm_label_key(name):
     if not name:
         return ""
@@ -261,8 +299,9 @@ def _norm_label_key(name):
 
 def disambiguate_local_names(features, max_pair_m=8000.0):
     """Append compact nautical compass suffixes `(NW)`, `(SW)`, `(SE)`, etc. when two or more
-    anchorages within `max_pair_m` (default 8 km) share the exact same name, without touching
-    unrelated same-named places farther apart."""
+    anchorages within `max_pair_m` (default 8 km) share the exact same name (e.g. three bays
+    around the same island all falling back to `Palaió Tríkeri`), without touching unrelated
+    same-named places farther apart."""
     by_key = {}
     for idx, f in enumerate(features):
         nm = (f.get("properties", {}).get("name") or "").strip()
@@ -367,10 +406,10 @@ def reconcile_tiled_features(tile_runs, land_geoms, seam_collar_m=2200.0):
             if not (in_x and in_y):
                 continue
             fid = f["id"]
-            prio, mm = _feature_rank_and_merge(f)
+            prio, mm, fams = _feature_rank_and_merge(f)
             prev = by_id.get(fid)
             if prev is None or prio > prev[0]:
-                by_id[fid] = (prio, mm, f)
+                by_id[fid] = (prio, mm, f, fams)
             # Distance to nearest tile seam in meters
             d_seam = min(
                 abs(lon - w) * m_per_lon,
@@ -399,7 +438,7 @@ def reconcile_tiled_features(tile_runs, land_geoms, seam_collar_m=2200.0):
 
     kept_idx = []
     kept_set = set()
-    for idx, (prio, mm, feat) in enumerate(ordered):
+    for idx, (prio, mm, feat, fams) in enumerate(ordered):
         fid = feat["id"]
         if not seam_flags.get(fid, False):
             # Strictly interior (> 2.2 km from every seam) -> already locally suppressed in Pass 1
@@ -413,8 +452,8 @@ def reconcile_tiled_features(tile_runs, land_geoms, seam_collar_m=2200.0):
         for j in nbrs:
             if j not in kept_set:
                 continue
-            _, mm_j, _ = ordered[j]
-            limit_m = max(mm, mm_j)
+            _, mm_j, feat_j, _ = ordered[j]
+            limit_m = _distinct_named_bay_seam_limit(feat, feat_j, max(mm, mm_j), fams)
             if _water_geodesic_within(lon1, lat1, float(lons[j]), float(lats[j]), limit_m, land_geoms, land_tree):
                 suppressed = True
                 break
@@ -429,10 +468,10 @@ def reconcile_tiled_features(tile_runs, land_geoms, seam_collar_m=2200.0):
 
 
 def apply_salted_ids(feature_collection, salt, prefix="b-", length=10):
-    """Optionally replace coordinate-derived IDs with deterministic HMAC IDs (salt never enters provenance).
+    """Replace public coordinate-derived IDs with deterministic salted HMAC IDs (never stored in provenance).
 
     Returns (new_feature_collection, mapping_list) where mapping_list records
-    {"public_id": ..., "salted_id": ..., "lat": ..., "lon": ...}.
+    {"public_id": ..., "salted_id": ..., "lat": ..., "lon": ...} for private concordance.
     """
     if not salt or len(salt) < 8:
         raise ValueError("Salt must be at least 8 characters long")
@@ -461,19 +500,26 @@ def apply_salted_ids(feature_collection, salt, prefix="b-", length=10):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Global coastal tile grid planner.")
-    ap.add_argument("--land-shp", type=Path, required=True, help="Extracted OSM land_polygons.shp")
-    ap.add_argument("--out", type=Path, required=True, help="Output JSON path for coastal tile manifest")
-    ap.add_argument("--lat-min", type=float, default=-60.0)
-    ap.add_argument("--lat-max", type=float, default=80.0)
-    ap.add_argument("--dlat", type=float, default=2.0)
+    ap = argparse.ArgumentParser(description="Global coastal tile grid planner & seam-merge pilot.")
+    ap.add_argument("--count-global", action="store_true", help="Compute exact global coastal tile count from OSM land polygons")
+    ap.add_argument("--out", type=Path, help="Optional JSON path to write coastal tile manifest")
     args = ap.parse_args()
 
-    grid = generate_global_tile_grid(args.lat_min, args.lat_max, args.dlat)
-    coastal = filter_coastal_tiles(grid, args.land_shp)
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_text(json.dumps({"total_grid": len(grid), "coastal_tiles": coastal}, indent=2) + "\n")
-    print(f"Global grid: {len(grid)} total tiles -> {len(coastal)} active coastal tiles ({args.out})")
+    if args.count_global:
+        from inputs import snapshot
+        files = snapshot(False, source="OpenStreetMap")
+        archive = files["land-polygons-split-4326.zip"][0]
+        grid = generate_global_tile_grid()
+        with TemporaryDirectory() as tmp:
+            with zipfile.ZipFile(archive) as z:
+                z.extractall(tmp)
+            shp = Path(tmp) / archive.stem / "land_polygons.shp"
+            coastal = filter_coastal_tiles(grid, shp)
+        print(f"Global grid: {len(grid)} total tiles (-60..+80 deg) -> {len(coastal)} active coastal tiles")
+        if args.out:
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            args.out.write_text(json.dumps({"total_grid": len(grid), "coastal_tiles": coastal}, indent=2) + "\n")
+            print(f"Wrote coastal tile manifest to {args.out}")
 
 
 if __name__ == "__main__":

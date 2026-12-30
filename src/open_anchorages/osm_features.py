@@ -99,3 +99,57 @@ def osm_maritime_features(files, tile_id, coast):
                 busy_coves.append(rec)
 
     return marina_tree, anchors, corrob_coves, busy_coves
+
+
+def osm_extra_corroborators(files, tile_id, coast):
+    """Extract low-weight Family-D corroborators (never standalone) for coastal lee-side
+    islets (`place=islet`) and waterfront pier+tavern/restaurant coves."""
+    acc_key = f"access_{tile_id}.json"
+    osm_key = f"osm_{tile_id}.json"
+    rec_key = f"recreation_{tile_id}.json"
+    if acc_key not in files and osm_key not in files:
+        return [], []
+    acc_els = json.loads(files[acc_key][0].read_bytes())["elements"] if acc_key in files else []
+    osm_els = json.loads(files[osm_key][0].read_bytes())["elements"] if osm_key in files else []
+    rec_els = json.loads(files[rec_key][0].read_bytes())["elements"] if rec_key in files else []
+    acc_ev = files[acc_key][1] if acc_key in files else files[osm_key][1]
+
+    islets = []
+    piers = []
+    taverns_xy = []
+    for obj in rec_els:
+        t = obj.get("tags", {})
+        if t.get("amenity") in ("restaurant", "bar", "cafe"):
+            pos = obj.get("center", obj)
+            if "lon" in pos and "lat" in pos:
+                taverns_xy.append(coast.forward(pos["lon"], pos["lat"]))
+
+    seen_ids = set()
+    for obj in acc_els + osm_els:
+        key = (obj.get("type"), obj.get("id"))
+        if key in seen_ids:
+            continue
+        seen_ids.add(key)
+        t = obj.get("tags", {})
+        pos = obj.get("center", obj)
+        if "lon" not in pos or "lat" not in pos:
+            continue
+        lon, lat = pos["lon"], pos["lat"]
+        if t.get("place") == "islet":
+            nm = t.get("name:en") or t.get("name") or ""
+            islets.append((lon, lat, nm, dict(acc_ev, id=f"{obj['type']}/{obj['id']}", kind="islet")))
+        elif (
+            t.get("man_made") in ("pier", "jetty", "quay")
+            and t.get("access") not in ("private", "no")
+            and t.get("mooring") != "commercial"
+        ):
+            nm = t.get("name:en") or t.get("name") or ""
+            piers.append((lon, lat, nm, dict(acc_ev, id=f"{obj['type']}/{obj['id']}", kind="tavern_pier")))
+
+    tavern_piers = []
+    if piers and taverns_xy:
+        ttree = cKDTree(np.asarray(taverns_xy).reshape(-1, 2))
+        for rec in piers:
+            if ttree.query(coast.forward(rec[0], rec[1]))[0] <= 250.0:
+                tavern_piers.append(rec)
+    return islets, tavern_piers

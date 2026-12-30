@@ -1,0 +1,31 @@
+{
+  "schema": 1,
+  "kind": "berth-exclusions",
+  "description": "Durable coordinate-anchored blacklist of verified non-existent or invalid berths suppressed cleanly in Stage-2 verification and packaging across global rebuilds.",
+  "exclusions": [
+    {
+      "id": "excl-nouadhibou-inland-desert",
+      "kind": "marina",
+      "lat": 20.962434,
+      "lon": -17.020306,
+      "radius_m": 250,
+      "pub_id": "mar-5a46d1b16c",
+      "osm_refs": ["way/571786765"],
+      "name_hint": "marinenouadhibo",
+      "reason": "Inland desert polygon >1 km from coastline with no water or marina infrastructure on satellite imagery.",
+      "allow_if_corroborated": false
+    },
+    {
+      "id": "excl-tiong-senegal-mudflat",
+      "kind": "marina",
+      "lat": 16.070083,
+      "lon": -16.476311,
+      "radius_m": 250,
+      "pub_id": "mar-38bfec7004",
+      "osm_refs": ["node/4001012988"],
+      "name_hint": "Tiong",
+      "reason": "Isolated OSM node on Senegal river delta mudflat with no piers, basin, or marina infrastructure on satellite imagery.",
+      "allow_if_corroborated": false
+    }
+  ]
+}

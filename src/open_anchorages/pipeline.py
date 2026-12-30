@@ -37,7 +37,7 @@ from open_anchorages.geo_utils import geohash, label
 from open_anchorages.hazards import excluded_hazards
 from open_anchorages.inputs import SETTLEMENTS, access, recreation, tags, wikidata
 from open_anchorages.marine import charts
-from open_anchorages.osm_features import osm_maritime_features
+from open_anchorages.osm_features import osm_extra_corroborators, osm_maritime_features
 
 _DIAG = float(STEP * np.sqrt(2.0))
 _CARD = float(STEP)
@@ -54,6 +54,42 @@ _NEIGHBORS_8 = (
 
 MIN_EVIDENCE = 3.55
 STRONG_EVIDENCE = 4.65
+
+
+def compute_noaa_dense_mask(
+    xy_m,
+    noaa_rec_stops,
+    noaa_tree,
+    radius_m=20000.0,
+    min_vessels=15,
+    bucket_m=5000.0,
+):
+    """Per-cell boolean mask identifying dense regional AIS coverage.
+
+    Replaces tile-wide ``noaa_tree is not None`` for negative suppression rules so
+    sparse stray tracks in fringe tiles or the non-US side of split border tiles
+    never suppress valid remote anchorages while dense US waters retain clutter control.
+    """
+    n = len(xy_m)
+    out = np.zeros(n, dtype=bool)
+    if noaa_tree is None or not noaa_rec_stops or n == 0:
+        return out
+    all_vids = {r[2] for r in noaa_rec_stops}
+    if len(all_vids) < min_vessels:
+        return out
+    vids_arr = [r[2] for r in noaa_rec_stops]
+    bx = np.floor(xy_m[:, 0] / bucket_m).astype(np.int64)
+    by = np.floor(xy_m[:, 1] / bucket_m).astype(np.int64)
+    buckets = {}
+    for idx, key in enumerate(zip(bx.tolist(), by.tolist())):
+        buckets.setdefault(key, []).append(idx)
+    for (gx, gy), idxs in buckets.items():
+        cx = (gx + 0.5) * bucket_m
+        cy = (gy + 0.5) * bucket_m
+        nbrs = noaa_tree.query_ball_point((cx, cy), radius_m)
+        if len(nbrs) >= min_vessels and len({vids_arr[k] for k in nbrs}) >= min_vessels:
+            out[idxs] = True
+    return out
 
 
 def enclosed(ranges):
@@ -113,17 +149,20 @@ def water_geodesic_suppress(coast, proposals, score, bays=None):
                 eu = float(np.hypot(r - r0, c - c0) * STEP)
                 vis_fn = getattr(coast, "visible_nav", getattr(coast, "visible", None))
                 is_vis = vis_fn(i, cand) if vis_fn is not None else False
-                # A candidate sitting in a different named bay that also carries AIS (B) or
-                # chart (A) evidence keeps its own anchorage unless it is close: two named
-                # bays are two anchorages, while pure C+D / D+E surf-coast candidates stay merged.
+                # Separate named bay with AIS (B) or chart (A) evidence, or a tight strong local
+                # vessel/chart cluster >= 600 m apart, keeps its own anchorage.
                 limit = merge_m
-                if (
+                cand_meta = proposals[cand][2]
+                cand_fams = set(cand_meta.get("families", ()))
+                diff_named_bay = (
                     bays is not None
-                    and bays[cand][0]
+                    and bool(bays[cand][0])
                     and not (bays[cand][0] & bays[i][1])
-                    and ({"A", "B"} & set(proposals[cand][2].get("families", ())))
-                ):
+                )
+                if diff_named_bay and ({"A", "B"} & cand_fams):
                     limit = max(520.0, 0.6 * merge_m)
+                elif cand_meta.get("local_strong_cluster"):
+                    limit = min(limit, 600.0)
                 if d <= limit and (d <= 520.0 or is_vis or (d <= 650.0 and eu > 0.0 and d <= 1.25 * eu)):
                     taken.add(cand)
             for dr, dc, step_m, is_diag in _NEIGHBORS_8:
@@ -411,6 +450,31 @@ def discover_tile(ctx, tile_id, box, osm_land_shp, no_odbl=False):
             return True
         return bool(peak_near[i] >= min_peak or ls_eff[i] >= min_peak or sail_eff[i] >= min_peak or wb_near_mask[i])
 
+    # Optional regional recreational AIS stops (NOAA MarineCadastre / DMA / AMSA)
+    noaa_stops = (ctx.get("annotated_ais") or {}).get(tile_id, [])
+    noaa_rec_stops = [
+        r
+        for r in noaa_stops
+        if (
+            r[3].get("vessel_type", 0) in (36, 37)
+            or (60 <= r[3].get("vessel_type", 0) < 70 and r[3].get("reported_status") == "1")
+        )
+        and r[3].get("reported_status") != "5"
+    ]
+    noaa_xy = np.array([coast.forward(*r[:2]) for r in noaa_rec_stops]) if noaa_rec_stops else None
+    noaa_tree = cKDTree(noaa_xy) if noaa_rec_stops else None
+    noaa_dense = compute_noaa_dense_mask(coast.xy_m, noaa_rec_stops, noaa_tree)
+    travellers = set()
+    if noaa_rec_stops:
+        by_v = {}
+        for idx_r, r in enumerate(noaa_rec_stops):
+            by_v.setdefault(r[2], []).append(noaa_xy[idx_r])
+        for vid, pts_v in by_v.items():
+            if len(pts_v) >= 2:
+                arr_v = np.asarray(pts_v)
+                if float(np.max(np.linalg.norm(arr_v - arr_v[0], axis=1))) >= 500.0:
+                    travellers.add(vid)
+
     restricted_tree = None
     marina_tree = None
     if use_osm:
@@ -450,6 +514,9 @@ def discover_tile(ctx, tile_id, box, osm_land_shp, no_odbl=False):
     _, osm_anchors, osm_corrob, osm_busy = (
         osm_maritime_features(files, tile_id, coast) if use_osm else (None, [], [], [])
     )
+    osm_islets, osm_tavern_piers = (
+        osm_extra_corroborators(files, tile_id, coast) if use_osm else ([], [])
+    )
     att = attendance.Attendance(coast, files, tile_id) if use_osm else None
 
     pool = {}
@@ -488,7 +555,29 @@ def discover_tile(ctx, tile_id, box, osm_land_shp, no_odbl=False):
         if i is not None and (score[i] >= 0.48 or wind[i] >= 0.50):
             put(i, "A", "kartverket", 1.9, [r])
 
-    # Family B: AIS vessel presence (EMODnet seasonal excess + World Bank Satellite AIS)
+    # Family B: AIS vessel presence (Regional AIS stops + EMODnet seasonal excess + World Bank Satellite AIS)
+    if noaa_rec_stops:
+        for idx_r, r in enumerate(noaa_rec_stops):
+            ev = r[3]
+            i = snap(*r[:2], 350)
+            if i is None:
+                continue
+            nbrs = noaa_tree.query_ball_point(noaa_xy[idx_r], 300)
+            vids = {noaa_rec_stops[k][2] for k in nbrs}
+            n_ves = len(vids)
+            n_trav = len(vids & travellers)
+            n_days = len({noaa_rec_stops[k][3]["version"][:10] for k in nbrs})
+            is_anchor_status = ev.get("reported_status") == "1"
+            if is_anchor_status or n_trav >= 2 or (n_trav >= 1 and n_ves >= 3):
+                w_ais = 4.1 + 0.35 * np.log1p(n_ves)
+            elif n_trav >= 1 and (n_ves >= 2 or n_days >= 2):
+                w_ais = 2.4
+            elif n_ves >= 2 or n_days >= 2:
+                w_ais = 1.2
+            else:
+                w_ais = 0.7
+            put(i, "B", "noaa_ais_anchor" if is_anchor_status else "noaa_ais", w_ais, [r], vessel_obs=True)
+
     if em.available:
         sig = (
             np.log1p(sail_eff)
@@ -580,7 +669,8 @@ def discover_tile(ctx, tile_id, box, osm_land_shp, no_odbl=False):
         if i is not None and sat_sheltered(i, 0.44, 0.48):
             if em.available and not em_has_approach(i, 0.05):
                 continue
-            put(i, "C", "s2_group2", 2.7, members[:2], vessel_obs=True)
+            w_s2_g2 = 1.85 if noaa_dense[i] else 2.7
+            put(i, "C", "s2_group2", w_s2_g2, members[:2], vessel_obs=True)
 
     for r in s2_rec:
         nd = r[3].get("distinct_dates", 2)
@@ -595,17 +685,21 @@ def discover_tile(ctx, tile_id, box, osm_land_shp, no_odbl=False):
         if i is not None and sat_sheltered(i, 0.48, 0.45):
             if em.available and not em_has_approach(i, 0.15):
                 continue
-            put(i, "C", "s2_boat", 1.9, [r], vessel_obs=True)
+            w_s2_single = 1.4 if noaa_dense[i] else 1.9
+            put(i, "C", "s2_boat", w_s2_single, [r], vessel_obs=True)
 
     # Family D & E: Hydrographic names, coastal infrastructure, and sheltered cove geomorphology
     def add_geomorph_if_textbook_cove(i, r):
         if not val[i] or feats["swing150"][i] < 0.35:
             return
         extreme_pocket = (
-            score[i] >= 0.85 and feats["max_arc_deg"][i] >= 330.0 and wind[i] >= 0.70
+            (not noaa_dense[i])
+            and score[i] >= 0.85 and feats["max_arc_deg"][i] >= 330.0 and wind[i] >= 0.70
             and (not em.available or em_has_approach(i, 0.40))
         )
-        if em.available:
+        if noaa_dense[i]:
+            strong_remote_cove = False
+        elif em.available:
             strong_remote_cove = (
                 (ls_eff[i] >= 1.5 or sail_eff[i] >= 0.8 or peak_near[i] >= 4.0)
                 and score[i] >= 0.65 and feats["max_arc_deg"][i] >= 220.0 and wind[i] >= 0.45 and res_depth[i]
@@ -675,9 +769,18 @@ def discover_tile(ctx, tile_id, box, osm_land_shp, no_odbl=False):
             i = snap(*r[:2], 450)
             if i is not None and (score[i] >= 0.42 or wind[i] >= 0.44):
                 put(i, "D", "osm_busy", 1.4, [r])
+        for r in osm_islets:
+            i = snap(*r[:2], 450)
+            if i is not None and (score[i] >= 0.40 or (wind[i] >= 0.45 and feats["max_arc_deg"][i] >= 110.0)):
+                put(i, "D", "osm_islet", 1.45, [r])
+        for r in osm_tavern_piers:
+            i = snap(*r[:2], 400)
+            if i is not None and (score[i] >= 0.36 or (wind[i] >= 0.42 and feats["max_arc_deg"][i] >= 100.0)):
+                put(i, "D", "osm_tavern_pier", 1.55, [r])
 
     if not em.available:
-        pocket_mask = val & (score >= 0.85) & (feats["max_arc_deg"] >= 340.0) & (wind >= 0.72) & (feats["swing150"] >= 0.35)
+        pocket_depth_ok = ~(res_depth & (coast.depth <= 2.2)) if coast.depth is not None else np.ones(len(coast.ll), dtype=bool)
+        pocket_mask = val & (~noaa_dense) & pocket_depth_ok & (score >= 0.85) & (feats["max_arc_deg"] >= 340.0) & (wind >= 0.72) & (feats["swing150"] >= 0.35)
         p_ids = np.flatnonzero(pocket_mask)
         if len(p_ids):
             psig = score + 0.6 * wind + 0.25 * feats["swing150"] + np.where(res_depth, 0.3, 0.0)
@@ -686,9 +789,12 @@ def discover_tile(ctx, tile_id, box, osm_land_shp, no_odbl=False):
             gv[rc_p] = psig[p_ids]
             mx = gv[rc_p] == ndimage.maximum_filter(gv, size=27)[rc_p]
             for i in p_ids[mx]:
-                put(int(i), "E", "geomorph_pocket_peak", 3.6, [])
+                # Pareto Rule P1: pocket coves corroborate named bays, AIS, or satellite boats (never E-only noise).
+                put(int(i), "E", "geomorph_pocket_peak", 2.15, [])
 
     for i in list(pool):
+        if noaa_dense[i]:
+            continue
         if not (pool[i]["vobs"] and val[i] and feats["swing150"][i] >= 0.15):
             continue
         if em.available:
@@ -744,13 +850,33 @@ def discover_tile(ctx, tile_id, box, osm_land_shp, no_odbl=False):
     for i, (ev_sum, n_fam, fams, names, mp, vobs) in pooled.items():
         if ev_sum < MIN_EVIDENCE:
             continue
-        explicit_anchor = bool(names & {"noaa_enc", "osm_anchor", "gn_anchor"})
+        # Pareto Rule P4: forbid D-only (uncorroborated name/active_market) candidates.
+        if fams and set(fams) == {"D"}:
+            continue
+        # Pareto Rule P5: forbid Kartverket-only A+D without vessel or physical-cove corroboration.
+        if (
+            fams
+            and set(fams) == {"A", "D"}
+            and "kartverket" in names
+            and not (names & {"noaa_enc", "osm_anchor", "gn_anchor"})
+        ):
+            continue
+        explicit_anchor = bool(names & {"noaa_enc", "osm_anchor", "gn_anchor", "noaa_ais_anchor"})
         if not explicit_anchor:
             if restricted_tree is not None and restricted_tree.query(coast.xy_m[i])[0] <= 100.0:
                 continue
             if marina_tree is not None:
                 d_mar = marina_tree.query(coast.xy_m[i])[0]
-                if d_mar <= 120.0 or (d_mar <= 240.0 and (score[i] >= 0.88 or not res_depth[i])):
+                strong_vobs_outside_basin = bool(
+                    vobs
+                    and (
+                        ("B" in fams and fams.get("B", 0.0) >= 2.3)
+                        or bool(names & {"s2_group2", "s2_group3", "s2_group3_calm5", "s2_recurrent", "s2_recurrent_4"})
+                    )
+                )
+                if d_mar <= 120.0 or (
+                    d_mar <= 240.0 and not strong_vobs_outside_basin and (score[i] >= 0.88 or not res_depth[i])
+                ):
                     continue
         if not val[i] and not (vobs and n_fam >= 2):
             continue
@@ -777,14 +903,16 @@ def discover_tile(ctx, tile_id, box, osm_land_shp, no_odbl=False):
                 and ((res_depth[i] and coast.depth[i] <= 2.5) or sd_i < 110.0)
             ):
                 continue
+        # Pareto Rule P3: uncorroborated satellite-only (C-only) candidates require BOTH 4+ date
+        # recurrence and a same-pass boat group inside a well-sheltered cove, and are suppressed in dense NOAA AIS.
         if fams and set(fams) == {"C"}:
+            if noaa_dense[i]:
+                continue
             if em.available and not em_has_approach(i, 0.05):
                 continue
-            has_rec_sig = bool(names & {"s2_recurrent", "s2_recurrent_4"})
             has_grp_sig = bool(names & {"s2_group2", "s2_group3", "s2_group3_calm5"})
-            strong_c = (has_rec_sig and has_grp_sig) or ("s2_recurrent_4" in names) or ("s2_group3_calm5" in names)
-            sheltered_c = sd_i <= 420.0 and score[i] >= 0.55 and wind[i] >= 0.50 and feats["max_arc_deg"][i] >= 190.0
-            if not (strong_c and sheltered_c):
+            sheltered_c = sd_i <= 380.0 and score[i] >= 0.65 and wind[i] >= 0.55 and feats["max_arc_deg"][i] >= 220.0
+            if not (("s2_recurrent_4" in names and has_grp_sig) and sheltered_c):
                 continue
         # Points resting only on coast geometry and/or satellite detections are speculation
         # where no leisure AIS exists within 8 km and no named place within 5 km.
@@ -832,10 +960,19 @@ def discover_tile(ctx, tile_id, box, osm_land_shp, no_odbl=False):
             mm = 900 if ev_sum >= STRONG_EVIDENCE else 1150
         else:
             mm = 800 if ev_sum >= STRONG_EVIDENCE else 1050
+        local_strong_cluster = bool(
+            pool[i]["names"] & {"s2_group3_calm5", "s2_recurrent_4", "noaa_ais_anchor", "osm_anchor", "noaa_enc"}
+        ) and n_fam >= 2 and ev_sum >= STRONG_EVIDENCE
         props[i] = (
             float(rk),
             mp,
-            {"merge_m": mm, "ev_score": round(ev_sum, 3), "families": sorted(fams), "signals": sorted(names)},
+            {
+                "merge_m": mm,
+                "ev_score": round(ev_sum, 3),
+                "families": sorted(fams),
+                "signals": sorted(names),
+                "local_strong_cluster": local_strong_cluster,
+            },
         )
 
     picks = water_geodesic_suppress(coast, props, score, bays)

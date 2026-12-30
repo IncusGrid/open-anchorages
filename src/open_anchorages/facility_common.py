@@ -110,7 +110,7 @@ class CoastProximity:
         lines = coast_doc.get("lines", []) if coast_doc else []
         for ln in lines:
             kind = ln.get("kind", "water")
-            is_nav = kind != "canal"
+            is_nav = (kind != "canal") or bool(ln.get("navigable"))
             pts = ln.get("pts") or []
             seg_pts = [(float(p[0]), float(p[1])) for p in pts]
             # Densify long straight segments (> 120 m) so distances to straight quays/canals are accurate

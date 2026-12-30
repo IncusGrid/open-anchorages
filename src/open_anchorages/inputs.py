@@ -95,6 +95,15 @@ def tags(files, tile_id):
             and all(t.get(k, "no") == "no" for k in ("harbour", "mooring"))
         ):
             continue
+        nat = t.get("natural")
+        if nat in ("bay", "cove", "beach"):
+            kind = nat
+        elif t.get("seamark:type") in ("anchorage", "anchor_berth"):
+            kind = "anchorage"
+        elif t.get("harbour", "no") != "no":
+            kind = "harbour"
+        else:
+            kind = "mooring"
         yield (
             pos["lon"],
             pos["lat"],
@@ -102,7 +111,8 @@ def tags(files, tile_id):
             dict(
                 evidence,
                 id=f"{el['type']}/{el['id']}",
-                bay=t.get("natural") in ("bay", "cove")
+                kind=kind,
+                bay=nat in ("bay", "cove")
                 or t.get("seamark:type") in ("anchorage", "anchor_berth"),
             ),
         )

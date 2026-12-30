@@ -31,8 +31,7 @@ from shapely.geometry import shape
 from open_anchorages import discover_boatyards as by
 from open_anchorages import discover_marinas as mar
 from open_anchorages import discover_moorings as dm
-from open_anchorages.facility_common import hav_m, norm_tokens, to_feature_collection
-from open_anchorages.facility_common import quality_gates
+from open_anchorages.facility_common import hav_m, norm_tokens, quality_gates, to_feature_collection
 
 FACILITY_OSMIUM_FILTERS = [
     # Marinas, harbours, piers, breakwaters, seamarks, clubs
@@ -59,7 +58,7 @@ FACILITY_OSMIUM_FILTERS = [
     "nwr/place=town,village,hamlet,suburb,quarter,neighbourhood,locality,island,islet,city",
     "nwr/natural=bay,cove,cape,peninsula,strait",
     "w/waterway=river,canal,fairway",
-    "wr/water=river,tidal,estuary,lagoon,harbour,basin,dock",
+    "wr/water=river,tidal,estuary,lagoon,harbour,basin,dock,lake,canal",
 ]
 
 _PLACE_VALUES = frozenset({
@@ -124,10 +123,12 @@ def _classify_feature(tags, geom_type):
     ):
         out.append("places")
 
-    # 3. Navigable waterways (river, canal, fairway, dock) + wide river/estuary/lagoon banks for CoastProximity
+    # 3. Navigable waterways (river, canal, fairway, dock) + wide river/estuary/lagoon/lake banks for CoastProximity
     if is_way and tags.get("waterway") in _WATERWAY_COAST_VALUES and not is_poly:
         out.append("water")
-    elif is_poly and tags.get("natural") == "water" and tags.get("water") in ("river", "tidal", "estuary", "lagoon", "harbour", "basin", "dock"):
+    elif is_poly and tags.get("natural") == "water" and tags.get("water") in (
+        "river", "tidal", "estuary", "lagoon", "harbour", "basin", "dock", "lake", "canal"
+    ):
         out.append("water")
 
     return out
@@ -176,6 +177,9 @@ def _to_facility_element(fid, osm_type, tags, geom):
 
 def _to_water_line(tags, geom):
     ww = tags.get("waterway") or tags.get("water") or "river"
+    # Reject tiny non-navigable inland ponds (< ~0.20 km², ~2e-5 sq deg) while keeping real cruising lakes
+    if ww == "lake" and geom.geom_type in ("Polygon", "MultiPolygon") and geom.area < 2e-5:
+        return None
     tier = "sea" if ww in ("fairway", "dock", "tidal", "estuary", "harbour", "basin", "lagoon") else "inland"
     coords = []
     if geom.geom_type == "LineString":
@@ -192,7 +196,12 @@ def _to_water_line(tags, geom):
     if len(pts) > 80:
         step = max(1, len(pts) // 80)
         pts = pts[::step] + ([pts[-1]] if pts[-1] != pts[::step][-1] else [])
-    return {"tier": tier, "kind": ww, "pts": pts}
+    rec = {"tier": tier, "kind": ww, "pts": pts}
+    if ww == "canal" and tags.get("boat") != "no" and (
+        tags.get("cemt") or tags.get("seamark:type") or tags.get("ship") == "yes" or tags.get("motorboat") == "yes"
+    ):
+        rec["navigable"] = True
+    return rec
 
 
 def filter_pbf_facilities(pbf_path, out_geojsonseq, save_filtered_pbf=None):
@@ -544,6 +553,46 @@ def slice_overture_jsonl_to_tiles(overture_jsonl, tiles, out_dir):
     return seen
 
 
+def slice_mooring_registries_to_tiles(registry_geojson, tiles, out_dir):
+    """Slice official government Open-Data mooring registry GeoJSON into per-tile `reg_moor_<tid>.json`."""
+    return _slice_registry_geojson_to_tiles(registry_geojson, tiles, out_dir, prefix="reg_moor")
+
+
+def slice_boatyard_registries_to_tiles(registry_geojson, tiles, out_dir):
+    """Slice official government Open-Data boatyard registry GeoJSON into per-tile `reg_by_<tid>.json`."""
+    return _slice_registry_geojson_to_tiles(registry_geojson, tiles, out_dir, prefix="reg_by")
+
+
+def _slice_registry_geojson_to_tiles(registry_geojson, tiles, out_dir, prefix="reg_moor"):
+    registry_geojson = Path(registry_geojson)
+    if not registry_geojson.exists():
+        return 0
+    doc = json.loads(registry_geojson.read_bytes())
+    out_dir = Path(out_dir)
+    tile_polys = [shapely.box(*t["padded"]) for t in tiles]
+    tile_ids = [t["id"] for t in tiles]
+    tile_tree = shapely.STRtree(tile_polys)
+    per_tile = defaultdict(list)
+    seen = 0
+    for f in doc.get("features") or []:
+        coords = (f.get("geometry") or {}).get("coordinates") or []
+        if len(coords) < 2:
+            continue
+        pt = shapely.Point(float(coords[0]), float(coords[1]))
+        hits = tile_tree.query(pt, predicate="intersects")
+        for ti in hits:
+            per_tile[tile_ids[int(ti)]].append(f)
+        if len(hits):
+            seen += 1
+    for tid, feats in per_tile.items():
+        tdir = out_dir / tid
+        tdir.mkdir(parents=True, exist_ok=True)
+        (tdir / f"{prefix}_{tid}.json").write_text(
+            json.dumps({"type": "FeatureCollection", "features": feats}, separators=(",", ":"), ensure_ascii=False)
+        )
+    return seen
+
+
 def _coast_from_land_shp(land_shp, bbox, water_lines):
     """Build exact `coast_doc` for a tile from OSM `land_polygons.shp` + sliced river/canal ways.
 
@@ -617,7 +666,7 @@ def _extract_harbour_basin_lines(fac_doc, base_coast_doc, max_sea_dist_m=1500.0)
         if not is_basin:
             continue
         if base_coast is None:
-            from open_anchorages.facility_common import CoastProximity
+            from facility_common import CoastProximity
             base_coast = CoastProximity(base_coast_doc)
         w, s, e, n = float(bb["minlon"]), float(bb["minlat"]), float(bb["maxlon"]), float(bb["maxlat"])
         if base_coast.bbox_dist_m((w, s, e, n)) > max_sea_dist_m:
@@ -644,7 +693,16 @@ def _process_tile_worker(args):
     moor_p = tdir / f"moor_{tid}.json"
     ov_p = tdir / f"overture_{tid}.json"
     enc_moor_p = tdir / f"enc_moor_{tid}.json"
-    if not fac_p.exists() and not ov_p.exists() and not moor_p.exists() and not enc_moor_p.exists():
+    reg_moor_p = tdir / f"reg_moor_{tid}.json"
+    reg_by_p = tdir / f"reg_by_{tid}.json"
+    if (
+        not fac_p.exists()
+        and not ov_p.exists()
+        and not moor_p.exists()
+        and not enc_moor_p.exists()
+        and not reg_moor_p.exists()
+        and not reg_by_p.exists()
+    ):
         return tid, [], [], [], None
     try:
         fac_doc = json.loads(fac_p.read_bytes()) if fac_p.exists() else {"elements": []}
@@ -655,6 +713,8 @@ def _process_tile_worker(args):
         enc_p = tdir / f"enc_{tid}.json"
         enc_doc = json.loads(enc_p.read_bytes()) if enc_p.exists() else None
         enc_moor_doc = json.loads(enc_moor_p.read_bytes()) if enc_moor_p.exists() else None
+        reg_moor_doc = json.loads(reg_moor_p.read_bytes()) if reg_moor_p.exists() else None
+        reg_by_doc = json.loads(reg_by_p.read_bytes()) if reg_by_p.exists() else None
         overture_doc = json.loads(ov_p.read_bytes()) if ov_p.exists() else None
         coast_doc = _coast_from_land_shp(land_shp, [w, s, e, n], water_lines)
         basin_lines = _extract_harbour_basin_lines(fac_doc, coast_doc)
@@ -672,7 +732,13 @@ def _process_tile_worker(args):
             fac_doc, coast_doc, region=tid, enc_doc=enc_doc, places_doc=places_doc, overture_doc=overture_doc
         )
         boatyards = by.discover_boatyards_region(
-            fac_doc, coast_doc, region=tid, enc_doc=enc_doc, places_doc=places_doc, overture_doc=overture_doc
+            fac_doc,
+            coast_doc,
+            region=tid,
+            enc_doc=enc_doc,
+            places_doc=places_doc,
+            overture_doc=overture_doc,
+            registry_doc=reg_by_doc,
         )
 
         # Combine mooring elements from fac_<tid>.json and moor_<tid>.json (deduped by type/id)
@@ -703,6 +769,7 @@ def _process_tile_worker(args):
             places_doc=places_doc,
             enc_moor_doc=enc_moor_doc,
             overture_doc=overture_doc,
+            registry_doc=reg_moor_doc,
             region=tid,
         )
 
@@ -755,6 +822,8 @@ def main():
     ap.add_argument("--noaa-encs-zip", type=Path, default=None, help="Optional NOAA All_ENCs.zip")
     ap.add_argument("--mooring-pbf", type=Path, default=None, help="Optional maritime-planet.osm.pbf for extra mooring areas")
     ap.add_argument("--overture-jsonl", type=Path, default=None, help="Optional global maritime Overture Places JSONL")
+    ap.add_argument("--mooring-registries", type=Path, default=None, help="Optional official Open-Data mooring registries GeoJSON")
+    ap.add_argument("--boatyard-registries", type=Path, default=None, help="Optional official Open-Data boatyard registries GeoJSON")
     ap.add_argument("--tiles-dir", type=Path, required=True, help="Directory for sliced per-tile facility JSONs")
     ap.add_argument("--out", type=Path, required=True, help="Output directory for global GeoJSONs")
     ap.add_argument("--workers", type=int, default=8)
@@ -815,6 +884,20 @@ def main():
         print(f"Sliced {n_ov:,} Overture maritime places ({time.time()-t0:.1f}s)", flush=True)
         if not args.tile_ids:
             (args.tiles_dir / ".overture_done").touch()
+
+    if args.mooring_registries and args.mooring_registries.exists() and (args.tile_ids or not (args.tiles_dir / ".reg_moor_done").exists()):
+        print(f"Slicing official Open-Data mooring registries from {args.mooring_registries} ...", flush=True)
+        n_rm = slice_mooring_registries_to_tiles(args.mooring_registries, tiles, args.tiles_dir)
+        print(f"Sliced {n_rm:,} official mooring registry fields ({time.time()-t0:.1f}s)", flush=True)
+        if not args.tile_ids:
+            (args.tiles_dir / ".reg_moor_done").touch()
+
+    if args.boatyard_registries and args.boatyard_registries.exists() and (args.tile_ids or not (args.tiles_dir / ".reg_by_done").exists()):
+        print(f"Slicing official Open-Data boatyard registries from {args.boatyard_registries} ...", flush=True)
+        n_rb = slice_boatyard_registries_to_tiles(args.boatyard_registries, tiles, args.tiles_dir)
+        print(f"Sliced {n_rb:,} official boatyard registry zones ({time.time()-t0:.1f}s)", flush=True)
+        if not args.tile_ids:
+            (args.tiles_dir / ".reg_by_done").touch()
 
     # 2. Parallel discovery across all coastal tiles
     print(f"Running global Marinas/Harbours + Boatyards + Moorings discovery across {len(tiles)} tiles (workers={args.workers}) ...", flush=True)

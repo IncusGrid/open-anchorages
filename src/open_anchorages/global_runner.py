@@ -12,7 +12,7 @@ from pathlib import Path
 import pyogrio
 import shapely
 
-from open_anchorages import inputs, pilots, pipeline, prevailing, tiler, traffic
+from open_anchorages import inputs, pilots, pipeline, prevailing, regional_ais, tiler, traffic
 from open_anchorages.geo_utils import encode
 
 _WORKER_STATE = {}
@@ -48,10 +48,21 @@ def _discover_global_common(cfg):
     gb = pick(cfg.get("global_bathy"), "gebco_2024_global.vrt", "gebco_2024_global.tif", "gebco.vrt")
     if gb is not None:
         _reg_file(common, "gebco_global.tif", gb, "GEBCO", gb.name)
-    eb = pick(cfg.get("emodnet_bathy"), "emodnet_bathy_eu.vrt", "emodnet_bathy_global.tif", "emodnet_global.tif")
+    eb = pick(cfg.get("emodnet_bathy"), "emodnet_bathy_2024_eu.vrt", "emodnet_bathy_eu.vrt", "emodnet_bathy_global.tif", "emodnet_global.tif")
     if eb is not None:
         _reg_file(common, "emodnet_global.tif", eb, "EMODnet Bathymetry", eb.name)
-    if "gebco_global.tif" not in common and "emodnet_global.tif" not in common:
+    reg_bathys = list(cfg.get("regional_bathy") or [])
+    if raw_dir:
+        for cand in ("noaa_cudem_us.vrt", "noaa_cudem_us.tif"):
+            p_rc = raw_dir / cand
+            if p_rc.exists() and str(p_rc) not in [str(x) for x in reg_bathys]:
+                reg_bathys.append(str(p_rc))
+    for idx_rb, rb in enumerate(reg_bathys):
+        p_rb = Path(rb)
+        if p_rb.exists():
+            src_lbl = "NOAA CUDEM" if "cudem" in p_rb.name.lower() else "Regional Bathymetry"
+            _reg_file(common, f"regional_bathy_{idx_rb:02d}.tif", p_rb, src_lbl, p_rb.name)
+    if "gebco_global.tif" not in common and "emodnet_global.tif" not in common and not any(k.startswith("regional_bathy_") for k in common):
         raise FileNotFoundError("Missing global bathymetry (--global-bathy or gebco_2024_global.vrt in --raw-dir)")
 
     wpi = pick(None, "WPI.zip")
@@ -144,7 +155,7 @@ def _init_worker(cfg):
     _WORKER_STATE["cfg"] = cfg
 
 
-def _run_one_tile(tile, gn_records, ag_records):
+def _run_one_tile(tile, gn_records, ag_records, ais_records=None):
     cfg = _WORKER_STATE["cfg"]
     ctx = _WORKER_STATE["ctx"]
     tid = tile["id"]
@@ -184,6 +195,8 @@ def _run_one_tile(tile, gn_records, ag_records):
         ctx["gn_names"][tid] = gn_records
     if ag_records is not None:
         ctx["agencies"][tid] = ag_records
+    if ais_records is not None:
+        ctx.setdefault("annotated_ais", {})[tid] = ais_records
 
     if ctx.get("wb_leisure_path"):
         wb_grid = traffic.read_window(
@@ -261,7 +274,9 @@ def main():
     ap.add_argument("--osm-version", default="osm-planet-pbf", help="OSM snapshot version label")
     ap.add_argument("--s2-dir", type=Path, default=None, help="Per-tile Sentinel-2 detections + optland dir")
     ap.add_argument("--global-bathy", type=Path, default=None, help="Global GEBCO bathymetry VRT/GeoTIFF")
-    ap.add_argument("--emodnet-bathy", type=Path, default=None, help="Pan-European EMODnet DTM GeoTIFF")
+    ap.add_argument("--emodnet-bathy", type=Path, default=None, help="Pan-European EMODnet DTM GeoTIFF/VRT")
+    ap.add_argument("--regional-bathy", type=Path, action="append", default=[], help="Optional high-resolution regional bathymetry VRT/GeoTIFF (e.g. NOAA CUDEM, repeatable)")
+    ap.add_argument("--ais-stops", type=Path, default=None, help="Optional regional AIS stops file or directory (NOAA/DMA/AMSA JSONL/CSV/ZIP)")
     ap.add_argument("--emodnet-dir", type=Path, default=None, help="Pan-European EMODnet Human Activities dir")
     ap.add_argument("--wb-leisure-tif", type=Path, default=None, help="Global World Bank Leisure AIS GeoTIFF")
     ap.add_argument("--geonames-zip", type=Path, default=None, help="Global GeoNames allCountries.zip")
@@ -299,6 +314,7 @@ def main():
         "s2_dir": str(args.s2_dir) if args.s2_dir else None,
         "global_bathy": str(args.global_bathy) if args.global_bathy else None,
         "emodnet_bathy": str(args.emodnet_bathy) if args.emodnet_bathy else None,
+        "regional_bathy": [str(p) for p in (args.regional_bathy or [])],
         "emodnet_dir": str(args.emodnet_dir) if args.emodnet_dir else None,
         "wb_leisure_tif": str(args.wb_leisure_tif) if args.wb_leisure_tif else None,
         "glo30_dir": str(args.glo30_dir) if args.glo30_dir else None,
@@ -313,10 +329,14 @@ def main():
         common = _discover_global_common(cfg)
         ag_by_tile = pilots.load_for_tiles(common, my_tiles)
         gn_by_tile = _load_geonames_for_tiles(args.geonames_zip, my_tiles) if args.geonames_zip else {}
+        ais_by_tile = regional_ais.load_ais_stops_for_tiles(args.ais_stops, my_tiles) if args.ais_stops else {}
         print(f"Pass 1: {len(my_tiles)} tiles, {args.workers} workers", flush=True)
         done = failed = 0
         with ProcessPoolExecutor(max_workers=args.workers, initializer=_init_worker, initargs=(cfg,)) as pool:
-            futs = {pool.submit(_run_one_tile, t, gn_by_tile.get(t["id"]), ag_by_tile.get(t["id"])): t["id"] for t in my_tiles}
+            futs = {
+                pool.submit(_run_one_tile, t, gn_by_tile.get(t["id"]), ag_by_tile.get(t["id"]), ais_by_tile.get(t["id"])): t["id"]
+                for t in my_tiles
+            }
             for fut in as_completed(futs):
                 done += 1
                 tid = futs[fut]

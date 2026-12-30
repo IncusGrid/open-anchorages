@@ -416,6 +416,75 @@ def _medoid(items):
     return min(items, key=lambda x: hav_m(x["lat"], x["lon"], clat, clon))
 
 
+def extract_registry_moorings(registry_doc, coast=None, coast_doc=None):
+    """Extract official government Open-Data mooring fields (e.g. QLD QPWS, NSW Maritime,
+    Balearics Posidonia, Friesland Marrekrite) normalized by `fetch_mooring_registries.py`.
+
+    When `coast` / `coast_doc` is supplied for a regional or tiled run, only features within
+    the local region bounding box and coastal proximity (`<= 2500 m`) are admitted so global
+    registry files never leak across tiles.
+    """
+    if not registry_doc:
+        return []
+    bbox = None
+    if coast_doc and coast_doc.get("lines"):
+        min_la = min_lo = 1e9
+        max_la = max_lo = -1e9
+        for ln in coast_doc["lines"]:
+            for p in ln.get("pts") or ():
+                la, lo = float(p[0]), float(p[1])
+                if la < min_la:
+                    min_la = la
+                if la > max_la:
+                    max_la = la
+                if lo < min_lo:
+                    min_lo = lo
+                if lo > max_lo:
+                    max_lo = lo
+        if min_la <= max_la:
+            pad = 0.05
+            bbox = (min_lo - pad, min_la - pad, max_lo + pad, max_la + pad)
+    out = []
+    for f in registry_doc.get("features") or []:
+        props = f.get("properties") or {}
+        coords = (f.get("geometry") or {}).get("coordinates") or []
+        if len(coords) >= 2:
+            lon, lat = float(coords[0]), float(coords[1])
+        elif "lon" in props and "lat" in props:
+            lon, lat = float(props["lon"]), float(props["lat"])
+        else:
+            continue
+        if bbox is not None and not (bbox[0] <= lon <= bbox[2] and bbox[1] <= lat <= bbox[3]):
+            continue
+        cd = coast.dist_m(lat, lon) if coast is not None else 0.0
+        nd = coast.nav_dist_m(lat, lon) if coast is not None else 0.0
+        if coast is not None and coast.tree is not None and cd > 2500.0:
+            continue
+        nm = clean_facility_name(props.get("name") or "")
+        sigs = list(props.get("signals") or ["official_mooring_registry"])
+        buoy_cnt = max(1, int(props.get("buoy_count") or 1))
+        out.append(
+            {
+                "lat": lat,
+                "lon": lon,
+                "diag_m": 60.0,
+                "bounds": (lon, lat, lon, lat),
+                "name": nm,
+                "score": max(4.6, float(props.get("score") or 4.6)),
+                "signals": sigs,
+                "is_buoy": False,
+                "is_official_registry": True,
+                "official_buoy_count": buoy_cnt,
+                "anchor_priority": 6,
+                "coast_dist_m": cd,
+                "nav_dist_m": nd,
+                "osm_ref": (props.get("osm_refs") or [f"registry/{f.get('id', '')}"])[0],
+                "tags": {"license": props.get("license", ""), "attribution": props.get("attribution", "")},
+            }
+        )
+    return out
+
+
 def discover_moorings_region(
     moor_osm_doc,
     coast_doc,
@@ -423,6 +492,7 @@ def discover_moorings_region(
     places_doc=None,
     enc_moor_doc=None,
     overture_doc=None,
+    registry_doc=None,
     region="",
     min_score=3.8,
 ):
@@ -432,6 +502,7 @@ def discover_moorings_region(
     items = []
     items.extend(extract_enc_moorings(enc_moor_doc, coast))
     items.extend(extract_overture_moorings(overture_doc, coast))
+    items.extend(extract_registry_moorings(registry_doc, coast, coast_doc=coast_doc))
     for el in (moor_osm_doc or {}).get("elements", []):
         pos = element_pos(el)
         if pos is None:
@@ -461,7 +532,7 @@ def discover_moorings_region(
         for it in grp:
             all_sigs.update(it["signals"])
         buoy_items = [x for x in grp if x.get("is_buoy")]
-        buoy_count = len(buoy_items)
+        buoy_count = len(buoy_items) + sum(int(x.get("official_buoy_count") or 0) for x in grp if x.get("is_official_registry"))
         best_single = max(x["score"] for x in grp)
         total_score = best_single + min(1.5, 0.25 * math.log1p(buoy_count))
         if len(all_sigs) >= 2:
@@ -479,7 +550,7 @@ def discover_moorings_region(
         # Reject isolated single offshore buoy (> 400 m from shore) or isolated single naval/ship barrel buoy
         has_charted_area = bool(
             all_sigs & {"osm_small_craft_mooring_area", "osm_mooring_restricted_area", "enc_achare_mooring", "overture_mooring_field"}
-        )
+        ) or any(x.get("is_official_registry") for x in grp)
         if buoy_count == 1 and not has_charted_area:
             if min_cd > 400.0 or any(x.get("is_barrel") for x in buoy_items):
                 continue

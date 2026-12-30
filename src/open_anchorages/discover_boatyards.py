@@ -143,13 +143,21 @@ def extract_waterfront_tree(elements):
     return cKDTree(xy), cos_lat
 
 
-def extract_overture_boatyards(overture_doc, coast, wf_tree=None, wf_cos=1.0, s2_hardstand_fn=None):
+def extract_overture_boatyards(
+    overture_doc,
+    coast,
+    wf_tree=None,
+    wf_cos=1.0,
+    s2_hardstand_fn=None,
+    marina_tree=None,
+    marina_cos=1.0,
+):
     """Extract strictly corroborated coastal dry-dock/boatyard/shipyard POIs from open-data
     Overture Maps Places (`CDLA-Permissive-2.0`).
 
     Requires multi-indicator physical evidence so offices, mobile mechanics, parts shops,
     brokers, and inland workshops are rejected while real unmapped yards (e.g. Koupetoris
-    Shipyard on Salamina) are recovered cleanly.
+    Shipyard on Salamina) and marina-adjacent marine service yards (Rule B1) are recovered cleanly.
     """
     if not overture_doc:
         return []
@@ -176,10 +184,24 @@ def extract_overture_boatyards(overture_doc, coast, wf_tree=None, wf_cos=1.0, s2
         has_wf = False
         if wf_tree is not None:
             has_wf = bool(wf_tree.query_ball_point([lon * 111320.0 * wf_cos, lat * 110540.0], 180.0))
+        near_marina = False
+        if marina_tree is not None:
+            near_marina = bool(
+                marina_tree.query_ball_point([lon * 111320.0 * marina_cos, lat * 110540.0], 250.0)
+            )
         has_s2_hardstand = bool(s2_hardstand_fn(lat, lon)) if s2_hardstand_fn is not None else False
 
         has_strong_name = bool(STRONG_OVERTURE_YARD_RE.search(raw_nm))
         is_marina_yard = (bcat == "marina" or cat == "boat_service") and bool(YARD_NAME_RE.search(raw_nm))
+        # Rule B1: Overture boat_service / engineering_service with yard/service name within 250 m of a marina
+        is_marina_service_yard = (
+            (
+                bcat in ("vehicle_service", "marine_service", "engineering_service", "repair_service")
+                or cat in ("boat_service", "boat_repair_service", "marine_service", "engineering_service", "shipyard", "boatyard")
+            )
+            and bool(YARD_NAME_RE.search(raw_nm))
+            and near_marina
+        )
         is_storage_yard = (
             bcat == "storage_facility"
             and cat in ("storage_facility", "boat_storage_facility", "self_storage_facility", "automotive_storage_facility")
@@ -200,6 +222,10 @@ def extract_overture_boatyards(overture_doc, coast, wf_tree=None, wf_cos=1.0, s2
             admit = True
             score = 3.80
             sigs.append("marina_yard_name")
+        elif is_marina_service_yard and cd <= 220.0 and conf >= 0.60:
+            admit = True
+            score = 3.80
+            sigs.append("overture_marina_service_yard")
         elif is_storage_yard and cd <= 220.0 and conf >= 0.65 and (cd <= 100.0 or has_wf or has_s2_hardstand or conf >= 0.90):
             admit = True
             score = 3.70
@@ -568,6 +594,68 @@ def score_boatyard_element(el, coast_dist_m, nav_dist_m):
     }
 
 
+def extract_registry_boatyards(registry_doc, coast=None, coast_doc=None):
+    """Extract official government Open-Data boatyard / haul-out zones (e.g. Balearics PortsIB
+    Zona Varada) normalized by `fetch_boatyard_registries.py`, clipped to the local region bbox."""
+    if not registry_doc:
+        return []
+    bbox = None
+    if coast_doc and coast_doc.get("lines"):
+        min_la = min_lo = 1e9
+        max_la = max_lo = -1e9
+        for ln in coast_doc["lines"]:
+            for p in ln.get("pts") or ():
+                la, lo = float(p[0]), float(p[1])
+                if la < min_la:
+                    min_la = la
+                if la > max_la:
+                    max_la = la
+                if lo < min_lo:
+                    min_lo = lo
+                if lo > max_lo:
+                    max_lo = lo
+        if min_la <= max_la:
+            pad = 0.05
+            bbox = (min_lo - pad, min_la - pad, max_lo + pad, max_la + pad)
+    out = []
+    for f in registry_doc.get("features") or []:
+        props = f.get("properties") or {}
+        coords = (f.get("geometry") or {}).get("coordinates") or []
+        if len(coords) >= 2:
+            lon, lat = float(coords[0]), float(coords[1])
+        elif "lon" in props and "lat" in props:
+            lon, lat = float(props["lon"]), float(props["lat"])
+        else:
+            continue
+        if bbox is not None and not (bbox[0] <= lon <= bbox[2] and bbox[1] <= lat <= bbox[3]):
+            continue
+        cd = coast.dist_m(lat, lon) if coast is not None else 0.0
+        nd = coast.nav_dist_m(lat, lon) if coast is not None else 0.0
+        if coast is not None and coast.tree is not None and cd > 2500.0:
+            continue
+        nm = clean_facility_name(props.get("name") or "")
+        sigs = list(props.get("signals") or ["official_boatyard_registry"])
+        out.append(
+            {
+                "lat": lat,
+                "lon": lon,
+                "diag_m": 60.0,
+                "bounds": (lon, lat, lon, lat),
+                "name": nm,
+                "score": max(4.6, float(props.get("score") or 4.6)),
+                "signals": sigs,
+                "anchor_priority": 6,
+                "coast_dist_m": cd,
+                "nav_dist_m": nd,
+                "is_explicit": True,
+                "is_official_registry": True,
+                "osm_ref": (props.get("osm_refs") or [f"registry/{f.get('id', '')}"])[0],
+                "tags": {"license": props.get("license", ""), "attribution": props.get("attribution", "")},
+            }
+        )
+    return out
+
+
 def discover_boatyards_region(
     fac_doc,
     coast_doc,
@@ -577,6 +665,7 @@ def discover_boatyards_region(
     places_doc=None,
     overture_doc=None,
     s2_hardstand_fn=None,
+    registry_doc=None,
 ):
     coast = CoastProximity(coast_doc)
     namer = SpatialNamer(fac_doc, places_doc)
@@ -585,7 +674,18 @@ def discover_boatyards_region(
     marina_tree, marina_cos = extract_marina_tree(elements)
     wf_tree, wf_cos = extract_waterfront_tree(elements)
     items = extract_enc_boatyards(enc_doc, coast)
-    items.extend(extract_overture_boatyards(overture_doc, coast, wf_tree=wf_tree, wf_cos=wf_cos, s2_hardstand_fn=s2_hardstand_fn))
+    items.extend(extract_registry_boatyards(registry_doc, coast, coast_doc=coast_doc))
+    items.extend(
+        extract_overture_boatyards(
+            overture_doc,
+            coast,
+            wf_tree=wf_tree,
+            wf_cos=wf_cos,
+            s2_hardstand_fn=s2_hardstand_fn,
+            marina_tree=marina_tree,
+            marina_cos=marina_cos,
+        )
+    )
     for el in elements:
         pos = element_pos(el)
         if pos is None:
@@ -604,6 +704,7 @@ def discover_boatyards_region(
             all_sigs.update(it["signals"])
         best_single = max(it["score"] for it in grp)
         has_explicit = any(it["is_explicit"] for it in grp)
+        has_registry = any(it.get("is_official_registry") for it in grp)
         min_cd = min(it["coast_dist_m"] for it in grp)
         max_diag = max(it["diag_m"] for it in grp)
 
@@ -637,7 +738,7 @@ def discover_boatyards_region(
             continue
         # Reject single-signal inland (> 130 m from coast without piers, or > 160 m unconditionally)
         eff_sigs = all_sigs - {"marina_context"}
-        if len(eff_sigs) <= 1 and (min_cd > 160.0 or (min_cd > 130.0 and n_piers == 0)):
+        if not has_registry and len(eff_sigs) <= 1 and (min_cd > 160.0 or (min_cd > 130.0 and n_piers == 0)):
             continue
         # Never emit plain `hardstand_polygon + slipway_corrob` (often riverside pubs/dinghy parks like Folly Inn)
         # unless corroborated by real boatyard/crane/repair/yard_name or >= 4 marina finger piers!
@@ -681,7 +782,7 @@ def discover_boatyards_region(
 
         # When a cluster overlaps a marina/sailing club (`marina_context`), require genuine commercial
         # haul-out/yard evidence (not merely a club slipway + jib crane or plain boat_storage)
-        if "marina_context" in all_sigs:
+        if "marina_context" in all_sigs and not has_registry:
             strong_haulout = bool(
                 all_sigs
                 & {
